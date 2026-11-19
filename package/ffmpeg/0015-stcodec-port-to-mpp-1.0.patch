@@ -1,0 +1,2046 @@
+From 0676a4218f03dba865997f340565736e8f5a7ae7 Mon Sep 17 00:00:00 2001
+From: mengbinghan <binghan.meng@spacemit.com>
+Date: Thu, 19 Nov 2026 21:58:26 +0800
+Subject: [PATCH] avcodec/stcodec: port the hardware codecs to MPP 1.0
+
+---
+ configure               |    8 +-
+ libavcodec/stcodecdec.c | 1178 ++++++++++++++++++++-------------------
+ libavcodec/stcodecenc.c |  433 +++++++-------
+ 3 files changed, 840 insertions(+), 779 deletions(-)
+
+diff --git a/configure b/configure
+index b8fbcca..03ebaba 100755
+--- a/configure
++++ b/configure
+@@ -7131,7 +7131,13 @@ enabled rkmpp             && { require_pkg_config rkmpp rockchip_mpp  rockchip/r
+                                  die "ERROR: rkmpp requires --enable-libdrm"; }
+                              }
+ enabled vapoursynth       && require_headers "vapoursynth/VSScript4.h vapoursynth/VapourSynth4.h"
+-enabled stcodec           && require_pkg_config spacemit_mpp "spacemit_mpp >= 0.0.1" vdec.h VDEC_CreateChannel
++enabled stcodec && {
++    test_pkg_config stcodec "spacemit_mpp >= 1.0.0" vdec/vdec_api.h VDEC_CreateChn ||
++        die "ERROR: stcodec requires spacemit_mpp >= 1.0.0"
++    # All MPP headers are rooted at includedir. Adding its sys/ subdirectory
++    # globally would resolve libc's <unistd.h> to <sys/unistd.h>.
++    add_cflags -I"$stcodec_incdir"
++}
+ 
+ if enabled gcrypt; then
+     GCRYPT_CONFIG="${cross_prefix}libgcrypt-config"
+diff --git a/libavcodec/stcodecdec.c b/libavcodec/stcodecdec.c
+index f9a92b7..fad6950 100755
+--- a/libavcodec/stcodecdec.c
++++ b/libavcodec/stcodecdec.c
+@@ -20,27 +20,29 @@
+  */
+ 
+ #include <drm_fourcc.h>
+-#include <pthread.h>
+-#include <time.h>
+-#include <unistd.h>
++#include <errno.h>
++#include <limits.h>
+ 
+ #include "avcodec.h"
+ #include "codec_internal.h"
+ #include "decode.h"
+-#include "h264_parse.h"
+-#include "hevc/parse.h"
+ #include "hwconfig.h"
+ #include "libavutil/buffer.h"
+ #include "libavutil/common.h"
+ #include "libavutil/frame.h"
+ #include "libavutil/hwcontext.h"
+ #include "libavutil/hwcontext_drm.h"
++#include "libavutil/imgutils.h"
+ #include "libavutil/log.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/mem.h"
+-#include "vdec.h"
++#include "libavutil/time.h"
++#include "vdec/vdec_api.h"
++#include "sys/sys_api.h"
++#include "sys/vb_api.h"
+ 
+-#define DROPFRAME_NUM_AFTER_FLUSH (10)
++#define STCODEC_OUTPUT_WAIT_MS 10
++#define STCODEC_STALL_TIMEOUT_US (5 * 1000000LL)
+ #define MAX_SUPPORT_WIDTH (4096)
+ #define MAX_SUPPORT_HEIGHT (4096)
+ #define MIN_SUPPORT_WIDTH (640)
+@@ -48,26 +50,17 @@
+ #define STRIDE_ALIGN (4)
+ 
+ typedef struct {
+-  MppVdecCtx* mpp_vdec_ctx;
+-  MppVdecPara* mpp_vdec_para;
+-  MppPacket* mpp_packet;
+-  MppFrame* mpp_frame;
+-
+-  // when receiving NULL packet , eos flag is set to 1.
+-  // default: 0
+-  char eos_reached;
+-  // when pts and dts of avpkt is both AV_NOPTS_VALUE, no_pts flag is set to 1.
+-  // default: 0
++  S32 chnId;
++
++  int runtime_initialized;
++  int enabled;
++  int input_eof;
++  int eos_sent;
++  int output_eof;
++  int error;
+   char no_pts;
+-  // when fisrt packet is coming, fisrt_packet flag is set to 0.
+-  // default: 1
+   char first_packet;
+-  // when fisrt frame is requested from decoder, fisrt_frame flag is set to 1.
+-  // default: 0
+-  char first_frame;
+-  int64_t duration;
+-  int64_t use_dts;
+-  char flushed;
++  char use_dts;
+ 
+   AVBufferRef* frames_ref;
+   AVBufferRef* device_ref;
+@@ -76,6 +69,8 @@ typedef struct {
+ typedef struct {
+   AVClass* av_class;
+   AVBufferRef* decoder_ref;
++  AVPacket pending_pkt;
++  int pending_pkt_valid;
+ 
+   // AVOption parameter
+   // defalut: 1
+@@ -89,365 +84,403 @@ typedef struct {
+ } STCODECDecodeContext;
+ 
+ typedef struct {
+-  MppFrame* mpp_frame;
+-  MppVdecCtx* mpp_vdec_ctx;
+-  enum AVPixelFormat av_pixel_format;
+   AVBufferRef* decoder_ref;
++  S32 chnId;
++  UL ulBufferId;
+ } STCODECFrameContext;
+ 
++static const enum AVPixelFormat stcodec_pix_fmts[] = {
++    AV_PIX_FMT_DRM_PRIME, AV_PIX_FMT_NV12, AV_PIX_FMT_NV21,
++    AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE,
++};
++
+ static MppPixelFormat stcodec_get_pixelformat(AVCodecContext* avctx) {
+   switch (avctx->pix_fmt) {
+     case AV_PIX_FMT_NV12:
+-      return PIXEL_FORMAT_NV12;
++      return MPP_PIXEL_FORMAT_NV12;
+     case AV_PIX_FMT_NV21:
+-      return PIXEL_FORMAT_NV21;
++      return MPP_PIXEL_FORMAT_NV21;
+     case AV_PIX_FMT_YUV420P:
+-      return PIXEL_FORMAT_I420;
++      return MPP_PIXEL_FORMAT_I420;
+     case AV_PIX_FMT_DRM_PRIME:
+       av_log(avctx, AV_LOG_DEBUG, "sw_pix_fmt %d.\n", avctx->sw_pix_fmt);
+       switch (avctx->sw_pix_fmt) {
+         case AV_PIX_FMT_NV12:
+-          return PIXEL_FORMAT_NV12;
++        case AV_PIX_FMT_NONE:
++          return MPP_PIXEL_FORMAT_NV12;
+         case AV_PIX_FMT_NV21:
+-          return PIXEL_FORMAT_NV21;
++          return MPP_PIXEL_FORMAT_NV21;
+         case AV_PIX_FMT_YUV420P:
+-          return PIXEL_FORMAT_I420;
++          return MPP_PIXEL_FORMAT_I420;
+         default:
+-          return PIXEL_FORMAT_NV12;
++          return MPP_PIXEL_FORMAT_NV12;
+       }
+     default:
+-      av_log(avctx, AV_LOG_ERROR, "MPP do not support this pixel format.\n");
+-      return PIXEL_FORMAT_UNKNOWN;
++      av_log(avctx, AV_LOG_ERROR,
++             "stcodec supports only NV12, NV21, YUV420P and DRM_PRIME output.\n");
++      return MPP_PIXEL_FORMAT_UNKNOWN;
+   }
+ }
+ 
+-static MppCodingType stcodec_get_codingtype(AVCodecContext* avctx) {
++static MppStreamCodecType stcodec_get_codingtype(AVCodecContext* avctx) {
+   switch (avctx->codec_id) {
+     case AV_CODEC_ID_H264:
+-      return CODING_H264;
++      return MPP_STREAM_CODEC_H264;
+     case AV_CODEC_ID_HEVC:
+-      return CODING_H265;
++      return MPP_STREAM_CODEC_H265;
+     case AV_CODEC_ID_VP8:
+-      return CODING_VP8;
++      return MPP_STREAM_CODEC_VP8;
+     case AV_CODEC_ID_VP9:
+-      return CODING_VP9;
++      return MPP_STREAM_CODEC_VP9;
+     case AV_CODEC_ID_MJPEG:
+-      return CODING_MJPEG;
++      return MPP_STREAM_CODEC_MJPEG;
+     case AV_CODEC_ID_VC1:
+-      return CODING_VC1;
++      return MPP_STREAM_CODEC_VC1;
+     case AV_CODEC_ID_MPEG2VIDEO:
+-      return CODING_MPEG2;
++      return MPP_STREAM_CODEC_MPEG2;
+     case AV_CODEC_ID_MPEG4:
+-      return CODING_MPEG4;
++      return MPP_STREAM_CODEC_MPEG4;
+     case AV_CODEC_ID_AVS:
+-      return CODING_AVS;
++      return MPP_STREAM_CODEC_AVS;
+     case AV_CODEC_ID_AVS2:
+-      return CODING_AVS2;
++      return MPP_STREAM_CODEC_AVS2;
+     default:
+       av_log(avctx, AV_LOG_ERROR, "MPP do not support this coding type.\n");
+-      return CODING_UNKNOWN;
++      return MPP_STREAM_CODEC_UNKNOWN;
+   }
+ }
+ 
+-static MppProfileType stcodec_get_profiletype(AVCodecContext* avctx) {
+-  av_log(avctx, AV_LOG_DEBUG, "Video profile is (%d).\n", avctx->profile);
+-  if (avctx->codec_id == AV_CODEC_ID_MPEG2VIDEO) {
+-    switch (avctx->profile) {
+-      case FF_PROFILE_MPEG2_422:
+-        return PROFILE_MPEG2_422;
+-      case FF_PROFILE_MPEG2_HIGH:
+-        return PROFILE_MPEG2_HIGH;
+-      case FF_PROFILE_MPEG2_SNR_SCALABLE:
+-        return PROFILE_MPEG2_SNR_SCALABLE;
+-      case FF_PROFILE_MPEG2_MAIN:
+-        return PROFILE_MPEG2_MAIN;
+-      case FF_PROFILE_MPEG2_SIMPLE:
+-        return PROFILE_MPEG2_SIMPLE;
+-      default:
+-        return PROFILE_UNKNOWN;
+-    }
+-  } else if (avctx->codec_id == AV_CODEC_ID_VC1) {
+-    switch (avctx->profile) {
+-      case FF_PROFILE_VC1_SIMPLE:
+-        return PROFILE_VC1_SIMPLE;
+-      case FF_PROFILE_VC1_MAIN:
+-        return PROFILE_VC1_MAIN;
+-      case FF_PROFILE_VC1_COMPLEX:
+-        return PROFILE_VC1_COMPLEX;
+-      case FF_PROFILE_VC1_ADVANCED:
+-        return PROFILE_VC1_ADVANCED;
+-      default:
+-        return PROFILE_UNKNOWN;
+-    }
+-  } else if (avctx->codec_id == AV_CODEC_ID_MJPEG) {
+-    switch (avctx->profile) {
+-      case FF_PROFILE_MJPEG_HUFFMAN_BASELINE_DCT:
+-        return PROFILE_MJPEG_HUFFMAN_BASELINE_DCT;
+-      case FF_PROFILE_MJPEG_HUFFMAN_EXTENDED_SEQUENTIAL_DCT:
+-        return PROFILE_MJPEG_HUFFMAN_EXTENDED_SEQUENTIAL_DCT;
+-      case FF_PROFILE_MJPEG_HUFFMAN_PROGRESSIVE_DCT:
+-        return PROFILE_MJPEG_HUFFMAN_PROGRESSIVE_DCT;
+-      case FF_PROFILE_MJPEG_HUFFMAN_LOSSLESS:
+-        return PROFILE_MJPEG_HUFFMAN_LOSSLESS;
+-      case FF_PROFILE_MJPEG_JPEG_LS:
+-        return PROFILE_MJPEG_JPEG_LS;
+-      default:
+-        return PROFILE_UNKNOWN;
+-    }
+-  } else {
+-    return PROFILE_UNKNOWN;
+-  }
+-}
+-
+-static int get_stride(int width, int align) {
+-  return (width + align - 1) & (~(align - 1));
+-}
+ 
+ static int stcodec_send_data_to_decoder(AVCodecContext* avctx, uint8_t* buffer,
+                                         int size, int64_t pts, int64_t dts,
+-                                        int64_t duration) {
++                                        int key_frame) {
+   STCODECDecodeContext* context = avctx->priv_data;
+   STCODECDecoder* decoder = (STCODECDecoder*)context->decoder_ref->data;
++  StreamBufferInfo streamInfo;
+   int ret = 0;
+ 
++  memset(&streamInfo, 0, sizeof(streamInfo));
++
+   if (!buffer && 0 == size) {
+-    // get a NULL packet, need to send EOS to decoder.
+-    PACKET_SetEos(decoder->mpp_packet, 1);
+-    PACKET_SetLength(decoder->mpp_packet, 0);
++    streamInfo.bEndOfStream = 1;
++    streamInfo.u32Size = 0;
++    streamInfo.pu8Addr = NULL;
+   } else {
+-    // just for debug
+-    av_log(avctx, AV_LOG_DEBUG, "%x %x %x %x %x length = %d\n", *buffer,
+-           *(buffer + 1), *(buffer + 2), *(buffer + 3), *(buffer + 4), size);
++    streamInfo.pu8Addr = buffer;
++    streamInfo.u32Size = size;
++    streamInfo.bEndOfStream = 0;
+ 
+-    PACKET_SetDataPointer(decoder->mpp_packet, buffer);
+-    PACKET_SetEos(decoder->mpp_packet, 0);
+-    PACKET_SetLength(decoder->mpp_packet, size);
+     if (pts != AV_NOPTS_VALUE) {
+-      PACKET_SetPts(decoder->mpp_packet, pts);
++      streamInfo.u64PTS = pts;
+     } else if (dts != AV_NOPTS_VALUE) {
+-      PACKET_SetPts(decoder->mpp_packet, dts);
+-      decoder->use_dts = 1;
+-    } else {
+-      decoder->no_pts = 1;
++      streamInfo.u64PTS = dts;
+     }
+-    av_log(avctx, AV_LOG_DEBUG, "Input packet pts : (%ld).\n", pts);
++    av_log(avctx, AV_LOG_DEBUG, "Input packet pts: %ld.\n", pts);
+   }
+ 
+-  // send packet to decoder, the packet will be copyed in decoder, so the packet
+-  // can be released.
+-  ret = VDEC_Decode(decoder->mpp_vdec_ctx,
+-                    PACKET_GetBaseData(decoder->mpp_packet));
++  streamInfo.eCodecType = stcodec_get_codingtype(avctx);
++  streamInfo.bKeyFrame = key_frame;
++  /* PULL readout also recycles CAPTURE buffers. Never wait for input space
++   * on this thread: preserve the packet and drive GetFrame on backpressure. */
++  ret = VDEC_SendStream(decoder->chnId, &streamInfo, 0);
++
+   if (ret) {
+-    if (ret == MPP_DATAQUEUE_FULL) {
+-      // input unblock mode will go here.
+-      av_log(avctx, AV_LOG_DEBUG,
+-             "Buffer is full, can not write %d bytes to decoder.\n", size);
++    if (ret == ERR_VDEC_BUSY || ret == ERR_VDEC_TIMEOUT) {
++      av_log(avctx, AV_LOG_DEBUG, "Buffer is full, cannot write %d bytes.\n", size);
+       ret = AVERROR(EAGAIN);
+     } else {
+-      av_log(avctx, AV_LOG_ERROR, "There is some unknown error(%d).\n", ret);
+-      ret = AVERROR_UNKNOWN;
++      av_log(avctx, AV_LOG_ERROR, "VDEC_SendStream error: %d.\n", ret);
++      ret = AVERROR_EXTERNAL;
+     }
+   } else {
+-    av_log(avctx, AV_LOG_DEBUG, "Write %d bytes to decoder.\n", size);
++    if (size && pts == AV_NOPTS_VALUE) {
++      if (dts != AV_NOPTS_VALUE)
++        decoder->use_dts = 1;
++      else
++        decoder->no_pts = 1;
++    }
++    av_log(avctx, AV_LOG_DEBUG, "Wrote %d bytes to decoder.\n", size);
+   }
+ 
+   return ret;
+ }
+ 
++
+ static int stcodec_close_decoder(AVCodecContext* avctx) {
+   STCODECDecodeContext* context = avctx->priv_data;
++  STCODECDecoder* decoder = context->decoder_ref ?
++      (STCODECDecoder*)context->decoder_ref->data : NULL;
+   av_log(avctx, AV_LOG_DEBUG, "Stcodec close decoder.\n");
++  av_packet_unref(&context->pending_pkt);
++  context->pending_pkt_valid = 0;
++  /* Stop hardware now. Exported AVFrames keep the disabled channel and its
++   * retired pools alive until their last release callback has run. */
++  if (decoder && decoder->enabled) {
++    int ret = VDEC_DisableChn(decoder->chnId);
++    if (ret != ERR_VDEC_OK)
++      av_log(avctx, AV_LOG_ERROR, "VDEC_DisableChn failed: %d\n", ret);
++    else
++      decoder->enabled = 0;
++  }
+   av_buffer_unref(&context->decoder_ref);
+   return 0;
+ }
+ 
+ static void stcodec_release_decoder(void* opaque, uint8_t* data) {
+   STCODECDecoder* decoder = (STCODECDecoder*)data;
+-  av_log(NULL, AV_LOG_DEBUG, "Stcodec release decoder.\n");
+-
+-  if (decoder->mpp_packet) {
+-    av_log(NULL, AV_LOG_DEBUG, "Destory mpp packet.\n");
+-    PACKET_Destory(decoder->mpp_packet);
+-    decoder->mpp_packet = NULL;
+-  }
++  int ret;
+ 
+-  if (decoder->mpp_frame) {
+-    av_log(NULL, AV_LOG_DEBUG, "Destory mpp frame.\n");
+-    FRAME_Destory(decoder->mpp_frame);
+-    decoder->mpp_frame = NULL;
++  if (decoder->chnId >= 0) {
++    if (decoder->enabled) {
++      ret = VDEC_DisableChn(decoder->chnId);
++      if (ret != ERR_VDEC_OK) {
++        av_log(NULL, AV_LOG_ERROR, "VDEC_DisableChn(%d) failed: %d\n",
++               decoder->chnId, ret);
++        goto done;
++      }
++    }
++    ret = VDEC_DestroyChn(decoder->chnId);
++    if (ret != ERR_VDEC_OK) {
++      av_log(NULL, AV_LOG_ERROR, "VDEC_DestroyChn(%d) failed: %d\n",
++             decoder->chnId, ret);
++      goto done;
++    }
++    decoder->chnId = -1;
+   }
+ 
+-  if (decoder->mpp_vdec_ctx) {
+-    av_log(NULL, AV_LOG_DEBUG, "Destory mpp vdec channel.\n");
+-    VDEC_DestoryChannel(decoder->mpp_vdec_ctx);
+-    decoder->mpp_vdec_ctx = NULL;
++  /* Exported frames retain decoder_ref, so all MPP frames are released here.
++   * Keep the runtime alive if channel cleanup fails instead of freeing
++   * resources that the channel may still use. */
++  if (decoder->runtime_initialized) {
++    ret = VDEC_Exit();
++    if (ret != ERR_VDEC_OK) {
++      av_log(NULL, AV_LOG_ERROR, "VDEC_Exit failed: %d\n", ret);
++      goto done;
++    }
++    ret = VB_Exit();
++    if (ret != 0) {
++      av_log(NULL, AV_LOG_ERROR, "VB_Exit failed: %d\n", ret);
++      goto done;
++    }
++    ret = SYS_Exit();
++    if (ret != 0)
++      av_log(NULL, AV_LOG_ERROR, "SYS_Exit failed: %d\n", ret);
+   }
+ 
++done:
+   av_buffer_unref(&decoder->frames_ref);
+   av_buffer_unref(&decoder->device_ref);
+   av_free(decoder);
+ }
+ 
+-static int stcodec_init_decoder(AVCodecContext* avctx) {
+-  STCODECDecodeContext* context = avctx->priv_data;
+-  STCODECDecoder* decoder = NULL;
+-  MppCodingType codectype = CODING_UNKNOWN;
++static int stcodec_ensure_hwframes(AVCodecContext* avctx,
++                                   STCODECDecoder* decoder,
++                                   int width, int height) {
++  enum AVPixelFormat sw_format = avctx->sw_pix_fmt == AV_PIX_FMT_NONE ?
++      AV_PIX_FMT_NV12 : avctx->sw_pix_fmt;
++  AVHWFramesContext* hwframes = NULL;
+   int ret;
+ 
+-  av_log(avctx, AV_LOG_DEBUG, "Stcodec init decoder.\n");
+-
+-  if ((avctx->width > MAX_SUPPORT_WIDTH || avctx->height > MAX_SUPPORT_HEIGHT ||
+-       avctx->width < MIN_SUPPORT_WIDTH ||
+-       avctx->height < MIN_SUPPORT_HEIGHT) &&
+-      (avctx->width != 0 || avctx->height != 0)) {
+-    av_log(avctx, AV_LOG_ERROR,
+-           "Stcodec decoder do not support the size (%d x %d), too big or too "
+-           "small.\n",
+-           avctx->width, avctx->height);
+-    ret = AVERROR_UNKNOWN;
+-    goto fail;
++  if (!decoder->device_ref && avctx->hw_device_ctx &&
++      ((AVHWDeviceContext*)avctx->hw_device_ctx->data)->type == AV_HWDEVICE_TYPE_DRM) {
++    decoder->device_ref = av_buffer_ref(avctx->hw_device_ctx);
++    if (!decoder->device_ref)
++      return AVERROR(ENOMEM);
+   }
+ 
+-  avctx->pix_fmt = ff_get_format(avctx, avctx->codec->pix_fmts);
+-  av_log(avctx, AV_LOG_DEBUG, "Use pixel format (%d).\n", avctx->pix_fmt);
++  if (!decoder->device_ref) {
++    decoder->device_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DRM);
++    if (!decoder->device_ref)
++      return AVERROR(ENOMEM);
+ 
+-  // create a decoder and a ref to it
+-  decoder = av_mallocz(sizeof(STCODECDecoder));
+-  if (!decoder) {
+-    av_log(avctx, AV_LOG_ERROR, "Failed to av_mallocz stcodec decoder.\n");
+-    ret = AVERROR(ENOMEM);
+-    goto fail;
++    ret = av_hwdevice_ctx_init(decoder->device_ref);
++    if (ret < 0) {
++      av_buffer_unref(&decoder->device_ref);
++      return ret;
++    }
+   }
+ 
+-  context->decoder_ref =
+-      av_buffer_create((uint8_t*)decoder, sizeof(*decoder),
+-                       stcodec_release_decoder, NULL, AV_BUFFER_FLAG_READONLY);
+-  if (!context->decoder_ref) {
+-    av_log(avctx, AV_LOG_ERROR,
+-           "Failed to create ref of stcodec decoder ref.\n");
+-    av_free(decoder);
+-    ret = AVERROR(ENOMEM);
+-    goto fail;
++  if (decoder->frames_ref) {
++    hwframes = (AVHWFramesContext*)decoder->frames_ref->data;
++    if (hwframes->width == width && hwframes->height == height &&
++        hwframes->sw_format == sw_format)
++      return 0;
++    av_buffer_unref(&decoder->frames_ref);
+   }
+ 
+-  av_log(avctx, AV_LOG_DEBUG, "Initialize stcodec decoder.\n");
++  decoder->frames_ref = av_hwframe_ctx_alloc(decoder->device_ref);
++  if (!decoder->frames_ref)
++    return AVERROR(ENOMEM);
+ 
+-  codectype = stcodec_get_codingtype(avctx);
+-  if (CODING_UNKNOWN == codectype) {
+-    av_log(avctx, AV_LOG_ERROR, "Unknown codec type (%d).\n", avctx->codec_id);
+-    av_free(decoder);
+-    ret = AVERROR_UNKNOWN;
+-    goto fail;
+-  }
++  hwframes = (AVHWFramesContext*)decoder->frames_ref->data;
++  hwframes->format = AV_PIX_FMT_DRM_PRIME;
++  hwframes->sw_format = sw_format;
++  hwframes->width = width;
++  hwframes->height = height;
+ 
+-  // Create the MPP context
+-  decoder->mpp_vdec_ctx = VDEC_CreateChannel();
+-  if (!decoder->mpp_vdec_ctx) {
+-    av_log(avctx, AV_LOG_ERROR, "Failed to create stcodec vdec channel.\n");
+-    av_free(decoder);
+-    ret = AVERROR_UNKNOWN;
+-    goto fail;
+-  }
++  ret = av_hwframe_ctx_init(decoder->frames_ref);
++  if (ret < 0)
++    av_buffer_unref(&decoder->frames_ref);
+ 
+-  // set para
+-  decoder->mpp_vdec_ctx->stVdecPara.eCodingType = codectype;
+-  decoder->mpp_vdec_ctx->stVdecPara.nProfile = stcodec_get_profiletype(avctx);
+-  decoder->mpp_vdec_ctx->stVdecPara.bInputBlockModeEnable = MPP_FALSE;
+-  decoder->mpp_vdec_ctx->stVdecPara.bOutputBlockModeEnable = MPP_TRUE;
+-  decoder->mpp_vdec_ctx->stVdecPara.nWidth = avctx->width;
+-  decoder->mpp_vdec_ctx->stVdecPara.nHeight = avctx->height;
+-  decoder->mpp_vdec_ctx->stVdecPara.nStride =
+-      get_stride(avctx->width, STRIDE_ALIGN);
+-  decoder->mpp_vdec_ctx->stVdecPara.nAlign = STRIDE_ALIGN;
+-  decoder->mpp_vdec_ctx->stVdecPara.eOutputPixelFormat =
+-      stcodec_get_pixelformat(avctx);
+-  if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME) {
+-    decoder->mpp_vdec_ctx->stVdecPara.eFrameBufferType =
+-        MPP_FRAME_BUFFERTYPE_DMABUF_INTERNAL;
+-  } else {
+-    decoder->mpp_vdec_ctx->stVdecPara.eFrameBufferType =
+-        MPP_FRAME_BUFFERTYPE_NORMAL_INTERNAL;
+-  }
+-  decoder->mpp_vdec_ctx->eCodecType = CODEC_V4L2_LINLONV5V7;
+-  if (avctx->width >= 3840 || avctx->height >= 2160) {
+-    av_log(avctx, AV_LOG_DEBUG, "4K video, downscale to 1080P.\n");
+-    decoder->mpp_vdec_ctx->stVdecPara.nScale = 2;
+-  } else {
+-    decoder->mpp_vdec_ctx->stVdecPara.nScale = 1;
++  return ret;
++}
++
++static av_cold int stcodec_init_decoder(AVCodecContext* avctx) {
++  STCODECDecodeContext* context = avctx->priv_data;
++  STCODECDecoder* decoder = NULL;
++  MppStreamCodecType codectype;
++  MppPixelFormat pixfmt;
++  VdecChnAttr attr;
++  int ret;
++
++  if (avctx->width > MAX_SUPPORT_WIDTH || avctx->height > MAX_SUPPORT_HEIGHT ||
++      avctx->width < MIN_SUPPORT_WIDTH || avctx->height < MIN_SUPPORT_HEIGHT) {
++    av_log(avctx, AV_LOG_ERROR,
++           "Stcodec decoder does not support size (%d x %d)\n",
++           avctx->width, avctx->height);
++    return AVERROR(EINVAL);
+   }
+ 
+-  if (context->scale > 1) {
+-    av_log(avctx, AV_LOG_ERROR, "Set scale parameter: (%d).\n", context->scale);
+-    decoder->mpp_vdec_ctx->stVdecPara.nScale = context->scale;
++  codectype = stcodec_get_codingtype(avctx);
++  if (codectype == MPP_STREAM_CODEC_UNKNOWN) {
++    av_log(avctx, AV_LOG_ERROR, "Unsupported codec\n");
++    return AVERROR(EINVAL);
+   }
+ 
+-  if (context->rotate > 0) {
+-    av_log(avctx, AV_LOG_ERROR, "Set rotate parameter: (%d).\n",
+-           context->rotate);
+-    decoder->mpp_vdec_ctx->stVdecPara.nRotateDegree = context->rotate;
+-  } else {
+-    decoder->mpp_vdec_ctx->stVdecPara.nRotateDegree = 0;
++  decoder = av_mallocz(sizeof(STCODECDecoder));
++  if (!decoder) {
++    av_log(avctx, AV_LOG_ERROR, "Failed to allocate decoder\n");
++    return AVERROR(ENOMEM);
+   }
+-  decoder->mpp_vdec_ctx->stVdecPara.nHorizonScaleDownRatio = 1;
+-  decoder->mpp_vdec_ctx->stVdecPara.nVerticalScaleDownRatio = 1;
+-  decoder->mpp_vdec_ctx->stVdecPara.bThumbnailMode = 0;
+-  decoder->mpp_vdec_ctx->stVdecPara.bIsInterlaced = MPP_FALSE;
++  decoder->chnId = -1;
++  av_packet_unref(&context->pending_pkt);
++  context->pending_pkt_valid = 0;
+ 
+-  // vdec init
+-  ret = VDEC_Init(decoder->mpp_vdec_ctx);
+-  if (ret) {
+-    av_log(avctx, AV_LOG_ERROR,
+-           "Failed to initialize stcodec vdec (ret = %d).\n", ret);
+-    ret = AVERROR_UNKNOWN;
+-    goto fail;
++  context->decoder_ref = av_buffer_create((uint8_t*)decoder, sizeof(*decoder),
++                                         stcodec_release_decoder, NULL,
++                                         AV_BUFFER_FLAG_READONLY);
++  if (!context->decoder_ref) {
++    av_log(avctx, AV_LOG_ERROR, "Failed to create buffer ref\n");
++    av_free(decoder);
++    return AVERROR(ENOMEM);
++  }
++
++  avctx->pix_fmt = ff_get_format(avctx, stcodec_pix_fmts);
++  if (avctx->pix_fmt == AV_PIX_FMT_NONE) {
++    av_log(avctx, AV_LOG_ERROR, "No supported pixel format\n");
++    return AVERROR(EINVAL);
++  }
++  /* ff_get_format defaults sw_pix_fmt to the last software choice (I420).
++   * DRM output uses the decoder's NV12 capture layout; do not accidentally
++   * request planar I420 because of the software fallback list ordering. */
++  if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME)
++    avctx->sw_pix_fmt = AV_PIX_FMT_NV12;
++
++  pixfmt = stcodec_get_pixelformat(avctx);
++  if (pixfmt == MPP_PIXEL_FORMAT_UNKNOWN) {
++    av_log(avctx, AV_LOG_ERROR, "Unsupported pixel format\n");
++    return AVERROR(EINVAL);
++  }
++
++  ret = SYS_Init();
++  if (ret != 0) {
++    av_log(avctx, AV_LOG_ERROR, "SYS_Init failed: %d\n", ret);
++    return AVERROR_EXTERNAL;
++  }
++  ret = VB_Init();
++  if (ret != 0) {
++    av_log(avctx, AV_LOG_ERROR, "VB_Init failed: %d\n", ret);
++    goto fail_sys;
++  }
++  /* Requires reference-counted VDEC_Init: every success owns one reference. */
++  ret = VDEC_Init();
++  if (ret != ERR_VDEC_OK) {
++    av_log(avctx, AV_LOG_ERROR, "VDEC_Init failed: %d\n", ret);
++    goto fail_vb;
++  }
++  decoder->runtime_initialized = 1;
++
++  memset(&attr, 0, sizeof(attr));
++  attr.eCodecType = codectype;
++  attr.eOutputPixelFormat = pixfmt;
++  attr.u32Align = STRIDE_ALIGN;
++  attr.u32Width = avctx->width;
++  attr.u32Height = avctx->height;
++  attr.bDispErrorFrame = 0;
++  attr.eOutputMode = VDEC_OUTPUT_PULL;
++
++  if (context->scale != 1) {
++    /* Explicit user-requested downscale via the "scale" AVOption. */
++    attr.stScale.bScaleEnable = 1;
++    attr.stScale.u32Width = avctx->width / context->scale;
++    attr.stScale.u32Height = avctx->height / context->scale;
++    attr.stScale.u32Align = 16;
++  } else if (avctx->width >= 3840 || avctx->height >= 2160) {
++    /*
++     * Auto-downscale 4K to 1080p (matches the legacy plugin behaviour):
++     * decoding 4K at full resolution needs a very deep DPB / high memory
++     * bandwidth on this hardware and is far slower than real time. The
++     * hardware scaler downsamples during decode, cutting DPB pressure and
++     * keeping playback smooth. Output frames are delivered at the scaled
++     * size (reported back via VDEC_GetFrame's frame geometry).
++     */
++    attr.stScale.bScaleEnable = 1;
++    attr.stScale.u32Width = 1920;
++    attr.stScale.u32Height = 1080;
++    attr.stScale.u32Align = 16;
++    av_log(avctx, AV_LOG_INFO,
++           "Auto-downscaling 4K (%dx%d) to 1920x1080 for smooth decode.\n",
++           avctx->width, avctx->height);
+   }
+ 
+-  // mpp packet init
+-  decoder->mpp_packet = PACKET_Create();
+-  if (!decoder->mpp_packet) {
+-    av_log(avctx, AV_LOG_ERROR, "Failed to initialize stcodec packet.\n");
+-    ret = AVERROR_UNKNOWN;
+-    goto fail;
++  attr.u32RotateDegree = context->rotate;
++
++  /* An exported frame can outlive its AVCodecContext. Probe free channels
++   * instead of wrapping a counter onto a channel still owned by those frames. */
++  for (int chn = 0; chn < VDEC_MAX_CHN; chn++) {
++    ret = VDEC_CreateChn(chn, &attr);
++    if (ret == ERR_VDEC_OK) {
++      decoder->chnId = chn;
++      break;
++    }
++    if (ret != ERR_VDEC_BUSY)
++      break;
++  }
++  if (ret != 0) {
++    av_log(avctx, AV_LOG_ERROR, "VDEC_CreateChn failed: %d\n", ret);
++    return AVERROR_EXTERNAL;
+   }
+ 
+-  // mpp frame init
+-  decoder->mpp_frame = FRAME_Create();
+-  if (!decoder->mpp_frame) {
+-    av_log(avctx, AV_LOG_ERROR, "Failed to initialize stcodec frame.\n");
+-    PACKET_Destory(decoder->mpp_packet);
+-    ret = AVERROR_UNKNOWN;
+-    goto fail;
++  ret = VDEC_EnableChn(decoder->chnId);
++  if (ret != 0) {
++    av_log(avctx, AV_LOG_ERROR, "VDEC_EnableChn failed: %d\n", ret);
++    return AVERROR_EXTERNAL;
+   }
++  decoder->enabled = 1;
+ 
+   decoder->first_packet = 1;
+-  decoder->first_frame = 0;
+-  decoder->duration = 0;
+-  decoder->use_dts = 0;
+-  decoder->flushed = 0;
+ 
+-  av_log(avctx, AV_LOG_DEBUG, "Stcodec decoder initialized successfully.\n");
+-
+-  decoder->device_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DRM);
+-  if (!decoder->device_ref) {
+-    av_log(avctx, AV_LOG_ERROR, "Failed to av_hwdevice_ctx_alloc\n");
+-    ret = AVERROR(ENOMEM);
+-    goto fail;
+-  }
+-  ret = av_hwdevice_ctx_init(decoder->device_ref);
+-  if (ret < 0) {
+-    av_log(avctx, AV_LOG_ERROR, "Failed to av_hwdevice_ctx_init\n");
+-    goto fail;
++  if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME) {
++    ret = stcodec_ensure_hwframes(avctx, decoder, avctx->width, avctx->height);
++    if (ret < 0) {
++      av_log(avctx, AV_LOG_ERROR, "Failed to initialize DRM hwframes: %d\n",
++             ret);
++      return ret;
++    }
+   }
+ 
+-  av_log(avctx, AV_LOG_DEBUG, "Initialized successfully.\n");
++  av_log(avctx, AV_LOG_INFO, "VDEC channel %d initialized\n", decoder->chnId);
+   return 0;
+ 
+-fail:
+-  av_log(avctx, AV_LOG_ERROR, "Failed to initialize stcodec decoder.\n");
+-  stcodec_close_decoder(avctx);
+-  return ret;
++  /* Partial MPP initialization. FFmpeg's close callback releases decoder_ref. */
++fail_vb:
++  VB_Exit();
++fail_sys:
++  SYS_Exit();
++  return AVERROR_EXTERNAL;
+ }
+ 
++
+ static int stcodec_send_packet(AVCodecContext* avctx, const AVPacket* avpkt) {
+   STCODECDecodeContext* context = avctx->priv_data;
+   STCODECDecoder* decoder = (STCODECDecoder*)context->decoder_ref->data;
+@@ -456,17 +489,9 @@ static int stcodec_send_packet(AVCodecContext* avctx, const AVPacket* avpkt) {
+          "Start send packet, pts(%ld) dts(%ld) duration(%ld).\n", avpkt->pts,
+          avpkt->dts, avpkt->duration);
+ 
+-  // handle EOF
+-  if (!avpkt->size) {
+-    av_log(avctx, AV_LOG_ERROR, "Get EOS from parser.\n");
+-    decoder->eos_reached = 1;
+-    // write a NULL data to decoder to inform the EOS.
+-    ret = stcodec_send_data_to_decoder(avctx, NULL, 0, 0, 0, 0);
+-    if (ret)
+-      av_log(avctx, AV_LOG_ERROR, "Failed to send EOS to decoder (ret = %d).\n",
+-             ret);
+-    return ret;
+-  }
++  /* Only ff_decode_get_packet's EOF starts draining, not a side-data packet. */
++  if (!avpkt->size)
++    return 0;
+ 
+   // on first packet, send extradata
+   if (decoder->first_packet) {
+@@ -477,13 +502,13 @@ static int stcodec_send_packet(AVCodecContext* avctx, const AVPacket* avpkt) {
+           avctx->codec_id == AV_CODEC_ID_VC1) {
+         ret = stcodec_send_data_to_decoder(avctx, avctx->extradata,
+                                            avctx->extradata_size, avpkt->pts,
+-                                           avpkt->dts, avpkt->duration);
++                                           avpkt->dts, 0);
+         if (ret) {
+-          av_log(avctx, AV_LOG_ERROR,
++          av_log(avctx, AV_LOG_DEBUG,
+                  "Failed to write extradata to decoder (ret = %d).\n", ret);
+           return ret;
+         } else {
+-          av_log(avctx, AV_LOG_ERROR,
++          av_log(avctx, AV_LOG_DEBUG,
+                  "Write extradata to decoder (size = %d).\n",
+                  avctx->extradata_size);
+         }
+@@ -494,7 +519,8 @@ static int stcodec_send_packet(AVCodecContext* avctx, const AVPacket* avpkt) {
+ 
+   // now send packet
+   ret = stcodec_send_data_to_decoder(avctx, avpkt->data, avpkt->size,
+-                                     avpkt->pts, avpkt->dts, avpkt->duration);
++                                     avpkt->pts, avpkt->dts,
++                                     !!(avpkt->flags & AV_PKT_FLAG_KEY));
+   if (ret) {
+     av_log(avctx, AV_LOG_DEBUG,
+            "Failed to write data to decoder (code = %d (%s)).\n", ret,
+@@ -509,354 +535,350 @@ static int stcodec_send_packet(AVCodecContext* avctx, const AVPacket* avpkt) {
+ }
+ 
+ static void stcodec_release_frame(void* opaque, uint8_t* data) {
+-  AVDRMFrameDescriptor* desc = (AVDRMFrameDescriptor*)data;
+-  AVBufferRef* framecontextref = (AVBufferRef*)opaque;
+-  STCODECFrameContext* framecontext =
+-      (STCODECFrameContext*)framecontextref->data;
+-
+-  av_log(NULL, AV_LOG_DEBUG, "Stcodec release frame.\n");
+-
+-  VDEC_ReturnOutputFrame(framecontext->mpp_vdec_ctx,
+-                         FRAME_GetBaseData(framecontext->mpp_frame));
++  STCODECFrameContext* framecontext = (STCODECFrameContext*)opaque;
+ 
+-  if (framecontext->av_pixel_format == AV_PIX_FMT_DRM_PRIME) {
+-    av_free(desc);
++  if (framecontext) {
++    VDEC_ReleaseFrame(framecontext->chnId, framecontext->ulBufferId);
++    av_buffer_unref(&framecontext->decoder_ref);
++    av_free(framecontext);
+   }
+-  FRAME_Destory(framecontext->mpp_frame);
+-  av_buffer_unref(&framecontext->decoder_ref);
+-  av_buffer_unref(&framecontextref);
++
++  /* data belongs to MPP; only VDEC_ReleaseFrame may release it. */
+ }
+ 
+-static int stcodec_receive_frame(AVCodecContext* avctx, AVFrame* frame) {
+-  STCODECDecodeContext* context = avctx->priv_data;
+-  STCODECDecoder* decoder = (STCODECDecoder*)context->decoder_ref->data;
+-  AVPacket pkt = {0};
+-  int freeslots;
+-  STCODECFrameContext* framecontext = NULL;
+-  AVBufferRef* framecontextref = NULL;
+-  MppFrame* mppframe = FRAME_Create();
+-  AVDRMFrameDescriptor* desc = NULL;
+-  AVDRMLayerDescriptor* layer = NULL;
+-  int ret = -1;
++static void stcodec_release_drm_frame(void* opaque, uint8_t* data) {
++  stcodec_release_frame(opaque, data);
++  av_free(data);
++}
+ 
+-  av_log(avctx, AV_LOG_DEBUG, "Start receive frame.\n");
+-
+-  if (!decoder->eos_reached) {
+-    // we get the available input queue num in decoder
+-    VDEC_GetParam(decoder->mpp_vdec_ctx, &(decoder->mpp_vdec_para));
+-    freeslots = decoder->mpp_vdec_para->nInputQueueLeftNum;
+-    av_log(avctx, AV_LOG_DEBUG, "Input queue left %d seat.\n", freeslots);
+-
+-    if (freeslots > 0) {
+-      ret = ff_decode_get_packet(avctx, &pkt);
+-      if (ret < 0 && ret != AVERROR_EOF) {
+-        av_log(avctx, AV_LOG_DEBUG,
+-               "Failed to ff_decode_get_packet (ret = %d (%s)).\n", ret,
+-               av_err2str(ret));
+-        goto request_output_frame;
+-      }
++static void stcodec_release_plane(void* opaque, uint8_t* data) {
++  AVBufferRef* frame_ref = opaque;
+ 
+-      ret = stcodec_send_packet(avctx, &pkt);
+-      av_packet_unref(&pkt);
++  av_buffer_unref(&frame_ref);
++}
+ 
+-      if (ret < 0) {
+-        av_log(avctx, AV_LOG_ERROR,
+-               "Failed to send packet to decoder (code = %d (%s)).\n", ret,
+-               av_err2str(ret));
+-        goto fail;
+-      }
+-    }
++static int stcodec_export_sw_frame(AVCodecContext* avctx, AVFrame* frame,
++                                   const VideoFrameInfo* frame_info) {
++  STCODECDecodeContext* context = avctx->priv_data;
++  STCODECDecoder* decoder = (STCODECDecoder*)context->decoder_ref->data;
++  const VideoFrame* video = &frame_info->stVFrame;
++  STCODECFrameContext* framecontext;
++  int planes = frame->format == AV_PIX_FMT_YUV420P ? 3 : 2;
++  int ret = AVERROR_INVALIDDATA;
++
++  if (frame->width <= 0 || frame->height <= 0 ||
++      frame_info->stVdecFrameInfo.stCommFrameInfo.ePixelFormat !=
++          stcodec_get_pixelformat(avctx) ||
++      video->u32PlaneNum < planes) {
++    av_log(avctx, AV_LOG_ERROR, "Invalid MPP software frame layout.\n");
++    goto fail;
+   }
+ 
+-request_output_frame:
+-  do {
+-    ret = VDEC_RequestOutputFrame(decoder->mpp_vdec_ctx,
+-                                  FRAME_GetBaseData(mppframe));
++  for (int i = 0; i < planes; i++) {
++    int rows = i ? AV_CEIL_RSHIFT(frame->height, 1) : frame->height;
++    int row_bytes = av_image_get_linesize(frame->format, frame->width, i);
+ 
+-    if (ret == MPP_CODER_NULL_DATA) {
+-      av_log(avctx, AV_LOG_DEBUG, "Null data, return.\n");
+-      VDEC_ReturnOutputFrame(decoder->mpp_vdec_ctx,
+-                             FRAME_GetBaseData(mppframe));
+-    }
+-
+-    if (ret == MPP_CODER_NO_DATA) {
+-      if (decoder->eos_reached) {
+-        av_log(avctx, AV_LOG_ERROR, "After EOS, no data, NOT return.\n");
+-        continue;
+-      }
+-
+-      av_log(avctx, AV_LOG_DEBUG, "NO data, return.\n");
+-      if (avctx->pix_fmt != AV_PIX_FMT_DRM_PRIME) {
+-        if (freeslots <= 0) {
+-          av_log(avctx, AV_LOG_DEBUG, "Slots is full, frame must be receive\n");
+-          av_log(avctx, AV_LOG_DEBUG,
+-               "FFmpeg conversion need sleep 5 ms, pixfmt(%d).\n",
+-               avctx->pix_fmt);
+-          usleep(5000);
+-          continue;
+-	}
+-      }
+-      ret = AVERROR(EAGAIN);
++    if (!video->ulPlaneVirAddr[i] || row_bytes <= 0 ||
++        video->u32PlaneStride[i] > INT_MAX ||
++        video->u32PlaneStride[i] < row_bytes ||
++        video->u32PlaneSize[i] <
++            (uint64_t)(rows - 1) * video->u32PlaneStride[i] + row_bytes) {
++      av_log(avctx, AV_LOG_ERROR, "Invalid MPP software frame plane %d.\n", i);
+       goto fail;
+     }
++    frame->data[i] = (uint8_t*)(uintptr_t)video->ulPlaneVirAddr[i];
++    frame->linesize[i] = video->u32PlaneStride[i];
++  }
+ 
+-  } while (ret == MPP_CODER_NULL_DATA || ret == MPP_CODER_NO_DATA);
+-
+-  av_log(avctx, AV_LOG_DEBUG, "Request frame (ret = %d).\n", ret);
+-
+-  if (ret == MPP_CODER_EOS && mppframe == NULL) {
+-    av_log(avctx, AV_LOG_ERROR, "EOS without data!\n");
+-    ret = AVERROR_EOF;
++  ret = AVERROR(ENOMEM);
++  framecontext = av_mallocz(sizeof(*framecontext));
++  if (!framecontext)
++    goto fail;
++  framecontext->decoder_ref = av_buffer_ref(context->decoder_ref);
++  if (!framecontext->decoder_ref) {
++    av_free(framecontext);
+     goto fail;
+   }
++  framecontext->chnId = decoder->chnId;
++  framecontext->ulBufferId = frame_info->ulBufferId;
+ 
+-  if (ret == MPP_CODER_EOS || FRAME_GetEos(mppframe) == 1) {
+-    av_log(avctx, AV_LOG_ERROR, "EOS with data!\n");
+-    VDEC_ReturnOutputFrame(decoder->mpp_vdec_ctx, FRAME_GetBaseData(mppframe));
+-    ret = AVERROR_EOF;
++  frame->buf[0] = av_buffer_create(frame->data[0], video->u32PlaneSize[0],
++                                   stcodec_release_frame, framecontext,
++                                   AV_BUFFER_FLAG_READONLY);
++  if (!frame->buf[0]) {
++    av_buffer_unref(&framecontext->decoder_ref);
++    av_free(framecontext);
+     goto fail;
+   }
+ 
+-  if (ret == MPP_ERROR_FRAME) {
+-    av_log(avctx, AV_LOG_ERROR, "ERROR frame, need discard.\n");
+-    VDEC_ReturnOutputFrame(decoder->mpp_vdec_ctx, FRAME_GetBaseData(mppframe));
+-    ret = AVERROR(EAGAIN);
+-    goto fail;
++  for (int i = 1; i < planes; i++) {
++    AVBufferRef* frame_ref = av_buffer_ref(frame->buf[0]);
++    if (!frame_ref)
++      goto fail_owned;
++    frame->buf[i] = av_buffer_create(frame->data[i], video->u32PlaneSize[i],
++                                     stcodec_release_plane, frame_ref,
++                                     AV_BUFFER_FLAG_READONLY);
++    if (!frame->buf[i]) {
++      av_buffer_unref(&frame_ref);
++      goto fail_owned;
++    }
+   }
+ 
+-  if (ret == MPP_RESOLUTION_CHANGED) {
+-    av_log(avctx, AV_LOG_ERROR, "Resolution changed.\n");
+-    AVHWFramesContext* hwframes;
++  return 0;
+ 
+-    av_log(avctx, AV_LOG_DEBUG, "Decoder noticed an info change (%dx%d).\n",
+-           decoder->mpp_vdec_ctx->stVdecPara.nWidth,
+-           decoder->mpp_vdec_ctx->stVdecPara.nHeight);
++fail:
++  VDEC_ReleaseFrame(decoder->chnId, frame_info->ulBufferId);
++fail_owned:
++  av_frame_unref(frame);
++  return ret;
++}
+ 
+-    avctx->width = decoder->mpp_vdec_ctx->stVdecPara.nWidth;
+-    avctx->height = decoder->mpp_vdec_ctx->stVdecPara.nHeight;
+ 
+-    av_buffer_unref(&decoder->frames_ref);
++static int stcodec_receive_frame(AVCodecContext* avctx, AVFrame* frame) {
++  STCODECDecodeContext* context = avctx->priv_data;
++  STCODECDecoder* decoder = (STCODECDecoder*)context->decoder_ref->data;
++  VideoFrameInfo frameInfo;
++  int64_t progress = av_gettime_relative();
++  int ret;
+ 
+-    decoder->frames_ref = av_hwframe_ctx_alloc(decoder->device_ref);
+-    if (!decoder->frames_ref) {
+-      av_log(avctx, AV_LOG_ERROR, "av_hwframe_ctx_alloc failed.\n");
+-      ret = AVERROR(ENOMEM);
+-      goto fail;
++  if (decoder->error)
++    return decoder->error;
++  if (decoder->output_eof)
++    return AVERROR_EOF;
++
++  for (;;) {
++    /* PULL mode: each read also returns released buffers to CAPTURE. */
++    ret = VDEC_GetFrame(decoder->chnId, &frameInfo, 0);
++    if (ret == 0)
++      break;
++    if (ret == ERR_VDEC_EOS) {
++      av_log(avctx, AV_LOG_DEBUG, "Received EOS from decoder.\n");
++      decoder->output_eof = 1;
++      return AVERROR_EOF;
+     }
+-
+-    hwframes = (AVHWFramesContext*)decoder->frames_ref->data;
+-    hwframes->format = AV_PIX_FMT_DRM_PRIME;
+-    if (avctx->sw_pix_fmt == AV_PIX_FMT_NONE)
+-      hwframes->sw_format = AV_PIX_FMT_NV12;
+-    else
+-      hwframes->sw_format = avctx->sw_pix_fmt;
+-    hwframes->width = avctx->width;
+-    hwframes->height = avctx->height;
+-    ret = av_hwframe_ctx_init(decoder->frames_ref);
+-    if (ret < 0) {
+-      av_log(avctx, AV_LOG_ERROR, "av_hwframe_ctx_init failed.\n");
+-      goto fail;
++    if (ret != ERR_VDEC_NO_FRAME && ret != ERR_VDEC_TIMEOUT) {
++      av_log(avctx, AV_LOG_ERROR, "VDEC_GetFrame failed: %d\n", ret);
++      return decoder->error = AVERROR_EXTERNAL;
+     }
+ 
+-    // here decoder is fully initialized, we need to feed it again with data
+-    ret = AVERROR(EAGAIN);
+-    goto fail;
+-  }
+-
+-  if (!ret) {
+-    av_log(NULL, AV_LOG_DEBUG, "Stcodec request a frame.\n");
+-    decoder->first_frame = 1;
+-    if (!decoder->flushed) {
+-      // setup general frame fields
+-      frame->format = avctx->pix_fmt;
+-      frame->width = avctx->width;
+-      frame->height = avctx->height;
+-      if (!decoder->no_pts) {
+-        if (!decoder->use_dts) {
+-          frame->pts = FRAME_GetPts(mppframe);
+-        } else {
+-          frame->pkt_dts = FRAME_GetPts(mppframe);
+-        }
++    if (!decoder->input_eof && !context->pending_pkt_valid) {
++      ret = ff_decode_get_packet(avctx, &context->pending_pkt);
++      if (ret == AVERROR_EOF) {
++        decoder->input_eof = 1;
++      } else if (ret < 0) {
++        return ret;
+       } else {
++        context->pending_pkt_valid = 1;
++      }
++    }
++
++    if (context->pending_pkt_valid) {
++      ret = stcodec_send_packet(avctx, &context->pending_pkt);
++      if (ret == 0) {
++        av_packet_unref(&context->pending_pkt);
++        context->pending_pkt_valid = 0;
++        progress = av_gettime_relative();
++        continue;
+       }
+-      av_log(avctx, AV_LOG_DEBUG, "frame pts:%ld pkt_dts:%ld\n", frame->pts,
+-             frame->pkt_dts);
+-      frame->interlaced_frame = 0;
+-      frame->top_field_first = 0;
+-
+-      framecontextref = av_buffer_allocz(sizeof(*framecontext));
+-      if (!framecontextref) {
+-        av_log(avctx, AV_LOG_ERROR, "Failed to alloc AvBufferRef.\n");
+-        ret = AVERROR(ENOMEM);
+-        goto fail;
++      if (ret != AVERROR(EAGAIN)) {
++        av_packet_unref(&context->pending_pkt);
++        context->pending_pkt_valid = 0;
++        return decoder->error = ret;
++      }
++    } else if (decoder->input_eof && !decoder->eos_sent) {
++      ret = stcodec_send_data_to_decoder(avctx, NULL, 0, 0, 0, 0);
++      if (ret == 0) {
++        decoder->eos_sent = 1;
++        progress = av_gettime_relative();
++        continue;
+       }
++      if (ret != AVERROR(EAGAIN))
++        return decoder->error = ret;
++    }
+ 
+-      // MPP decoder needs to be closed only when all frames have been released.
+-      framecontext = (STCODECFrameContext*)framecontextref->data;
+-      framecontext->decoder_ref = av_buffer_ref(context->decoder_ref);
+-      framecontext->mpp_frame = mppframe;
+-      framecontext->mpp_vdec_ctx = decoder->mpp_vdec_ctx;
+-      framecontext->av_pixel_format = avctx->pix_fmt;
+-
+-      if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME) {
+-        desc = av_mallocz(sizeof(AVDRMFrameDescriptor));
+-        if (!desc) {
+-          ret = AVERROR(ENOMEM);
+-          goto fail;
+-        }
++    /* Input backpressure and EOS draining both need readout, not another
++     * blocking SendStream. A retained packet (including extradata/EOS retries)
++     * is retried before consuming any newer packet from libavcodec. */
++    ret = VDEC_GetFrame(decoder->chnId, &frameInfo, STCODEC_OUTPUT_WAIT_MS);
++    if (ret == 0)
++      break;
++    if (ret == ERR_VDEC_EOS) {
++      decoder->output_eof = 1;
++      return AVERROR_EOF;
++    }
++    if (ret != ERR_VDEC_NO_FRAME && ret != ERR_VDEC_TIMEOUT) {
++      av_log(avctx, AV_LOG_ERROR, "VDEC_GetFrame failed: %d\n", ret);
++      return decoder->error = AVERROR_EXTERNAL;
++    }
++    if (av_gettime_relative() - progress >= STCODEC_STALL_TIMEOUT_US) {
++      av_log(avctx, AV_LOG_ERROR, "VDEC made no progress for 5 seconds%s.\n",
++             decoder->eos_sent ? " while draining" : " under input backpressure");
++      return decoder->error = AVERROR(ETIMEDOUT);
++    }
++  }
+ 
+-        desc->nb_objects = 1;
+-        desc->objects[0].fd = FRAME_GetFD(mppframe, 0);
+-
+-        desc->nb_layers = 1;
+-        layer = &desc->layers[0];
+-        switch (avctx->sw_pix_fmt) {
+-          case AV_PIX_FMT_NV12:
+-            layer->format = DRM_FORMAT_NV12;
+-            layer->nb_planes = 2;
+-            break;
+-          case AV_PIX_FMT_NV21:
+-            layer->format = DRM_FORMAT_NV21;
+-            layer->nb_planes = 2;
+-            break;
+-          case AV_PIX_FMT_YUV420P:
+-            layer->format = DRM_FORMAT_YUV420;
+-            layer->nb_planes = 3;
+-            break;
+-          default:
+-            layer->format = DRM_FORMAT_NV12;
+-            layer->nb_planes = 2;
+-            break;
+-        }
++  /* Successful GetFrame owns a real frame, even when it carries the LAST
++   * flag. Deliver it before reporting EOF on the next receive call. */
++  if (frameInfo.stVdecFrameInfo.bEndOfStream)
++    decoder->output_eof = 1;
+ 
+-        layer->planes[0].object_index = 0;
+-        layer->planes[1].object_index = 0;
+-        layer->planes[2].object_index = 0;
+-        if (layer->format == DRM_FORMAT_NV12
+-            || layer->format == DRM_FORMAT_NV21) {
+-          layer->planes[0].offset = 0;
+-          layer->planes[0].pitch = get_stride(frame->width, STRIDE_ALIGN);
+-          layer->planes[1].offset = layer->planes[0].pitch * frame->height;
+-          layer->planes[1].pitch = get_stride(frame->width, STRIDE_ALIGN);
+-          desc->objects[0].size = layer->planes[0].pitch * frame->height +
+-              layer->planes[1].pitch * frame->height / 2;
+-        } else if (layer->format == DRM_FORMAT_YUV420) {
+-            layer->planes[0].offset = 0;
+-            layer->planes[0].pitch = get_stride(frame->width, STRIDE_ALIGN);
+-            layer->planes[1].offset = layer->planes[0].pitch * frame->height;
+-            layer->planes[1].pitch = get_stride(((frame->width * 4 + 7) >> 3),
+-                STRIDE_ALIGN);
+-            layer->planes[2].offset = layer->planes[1].offset +
+-                layer->planes[1].pitch * frame->height / 2;
+-            layer->planes[2].pitch = get_stride(((frame->width * 4 + 7) >> 3),
+-                STRIDE_ALIGN);
+-            desc->objects[0].size = layer->planes[0].pitch * frame->height +
+-                layer->planes[1].pitch * frame->height / 2 +
+-                layer->planes[2].pitch * frame->height / 2;
+-        }
+-        av_log(avctx, AV_LOG_DEBUG, "fd=%d size=%ld\n", desc->objects[0].fd,
+-               desc->objects[0].size);
++  frame->width = frameInfo.stVdecFrameInfo.stCommFrameInfo.u32Width;
++  frame->height = frameInfo.stVdecFrameInfo.stCommFrameInfo.u32Height;
++  frame->format = avctx->pix_fmt;
+ 
+-        frame->data[0] = (uint8_t*)desc;
+-        frame->buf[0] = av_buffer_create((uint8_t*)desc, sizeof(*desc),
+-                                         stcodec_release_frame, framecontextref,
+-                                         AV_BUFFER_FLAG_READONLY);
+-        frame->hw_frames_ctx = av_buffer_ref(decoder->frames_ref);
+-        if (!frame->hw_frames_ctx) {
+-          av_log(avctx, AV_LOG_ERROR, "Failed to create hw_frames_ctx.\n");
+-          ret = AVERROR(ENOMEM);
+-          goto fail;
+-        }
+-      } else if (avctx->pix_fmt == AV_PIX_FMT_NV12 ||
+-                 avctx->pix_fmt == AV_PIX_FMT_NV21) {
+-        frame->linesize[0] = get_stride(avctx->width, STRIDE_ALIGN);
+-        frame->linesize[1] = get_stride(avctx->width, STRIDE_ALIGN);
+-        frame->data[0] = FRAME_GetDataPointer(mppframe, 0);
+-        frame->data[1] = FRAME_GetDataPointer(mppframe, 1);
+-        frame->buf[0] = av_buffer_create(
+-            (uint8_t*)(frame->data[0]), sizeof(frame->data[0]),
+-            stcodec_release_frame, framecontextref, AV_BUFFER_FLAG_READONLY);
+-      } else if (avctx->pix_fmt == AV_PIX_FMT_YUV420P) {
+-        frame->linesize[0] = get_stride(avctx->width, STRIDE_ALIGN);
+-        frame->linesize[1] = get_stride(((frame->width * 4 + 7) >> 3),
+-            STRIDE_ALIGN);
+-        frame->linesize[2] = get_stride(((frame->width * 4 + 7) >> 3),
+-            STRIDE_ALIGN);
+-        frame->data[0] = FRAME_GetDataPointer(mppframe, 0);
+-        frame->data[1] = FRAME_GetDataPointer(mppframe, 1);
+-        frame->data[2] = FRAME_GetDataPointer(mppframe, 2);
+-
+-        frame->buf[0] = av_buffer_create(
+-            (uint8_t*)(frame->data[0]), sizeof(frame->data[0]),
+-            stcodec_release_frame, framecontextref, AV_BUFFER_FLAG_READONLY);
+-      }
++  if (!decoder->no_pts) {
++    if (!decoder->use_dts) {
++      frame->pts = frameInfo.stVFrame.u64PTS;
++    } else {
++      frame->pkt_dts = frameInfo.stVFrame.u64PTS;
++    }
++  }
+ 
+-      if (!frame->buf[0]) {
+-        av_log(avctx, AV_LOG_ERROR,
+-               "Failed to create AVDRMFrameDescriptor ref.\n");
+-        ret = AVERROR(ENOMEM);
+-        goto fail;
+-      }
+-    } else if (decoder->flushed < DROPFRAME_NUM_AFTER_FLUSH) {
+-      VDEC_ReturnOutputFrame(decoder->mpp_vdec_ctx,
+-                             FRAME_GetBaseData(mppframe));
+-      av_log(avctx, AV_LOG_ERROR, "Drop some frames after flush, num=%d.\n",
+-             decoder->flushed);
+-      decoder->flushed++;
+-      ret = AVERROR(EAGAIN);
+-      goto fail;
+-    } else if (decoder->flushed == DROPFRAME_NUM_AFTER_FLUSH) {
+-      VDEC_ReturnOutputFrame(decoder->mpp_vdec_ctx,
+-                             FRAME_GetBaseData(mppframe));
+-      ret = AVERROR(EAGAIN);
++  if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME) {
++    AVDRMFrameDescriptor* desc = av_mallocz(sizeof(AVDRMFrameDescriptor));
++    STCODECFrameContext* framecontext = NULL;
++
++    if (!desc) {
++      VDEC_ReleaseFrame(decoder->chnId, frameInfo.ulBufferId);
++      return AVERROR(ENOMEM);
++    }
++
++    MppPixelFormat frame_pixfmt =
++        frameInfo.stVdecFrameInfo.stCommFrameInfo.ePixelFormat;
++    enum AVPixelFormat sw_pix_fmt = avctx->sw_pix_fmt == AV_PIX_FMT_NONE ?
++        AV_PIX_FMT_NV12 : avctx->sw_pix_fmt;
++
++    if (!((frame_pixfmt == MPP_PIXEL_FORMAT_NV12 &&
++           sw_pix_fmt == AV_PIX_FMT_NV12 &&
++           frameInfo.stVFrame.u32PlaneNum >= 2) ||
++          (frame_pixfmt == MPP_PIXEL_FORMAT_NV21 &&
++           sw_pix_fmt == AV_PIX_FMT_NV21 &&
++           frameInfo.stVFrame.u32PlaneNum >= 2) ||
++          (frame_pixfmt == MPP_PIXEL_FORMAT_I420 &&
++           sw_pix_fmt == AV_PIX_FMT_YUV420P &&
++           frameInfo.stVFrame.u32PlaneNum >= 3)) ||
++        frameInfo.stVFrame.u32Fd[0] == (UL)-1) {
+       av_log(avctx, AV_LOG_ERROR,
+-             "Drop some frames after flush finish, num=%d.\n",
+-             decoder->flushed);
+-      decoder->flushed = 0;
+-      goto fail;
++             "DRM_PRIME zero-copy supports only NV12, NV21 and YUV420P dmabuf frames.\n");
++      av_free(desc);
++      VDEC_ReleaseFrame(decoder->chnId, frameInfo.ulBufferId);
++      return AVERROR(EINVAL);
++    }
++
++    framecontext = av_mallocz(sizeof(*framecontext));
++    if (!framecontext) {
++      av_free(desc);
++      VDEC_ReleaseFrame(decoder->chnId, frameInfo.ulBufferId);
++      return AVERROR(ENOMEM);
++    }
++
++    framecontext->decoder_ref = av_buffer_ref(context->decoder_ref);
++    if (!framecontext->decoder_ref) {
++      av_free(framecontext);
++      av_free(desc);
++      VDEC_ReleaseFrame(decoder->chnId, frameInfo.ulBufferId);
++      return AVERROR(ENOMEM);
++    }
++    framecontext->chnId = decoder->chnId;
++    framecontext->ulBufferId = frameInfo.ulBufferId;
++
++    desc->nb_objects = 1;
++    desc->objects[0].fd = (int)frameInfo.stVFrame.u32Fd[0];
++
++    desc->nb_layers = 1;
++    if (sw_pix_fmt == AV_PIX_FMT_NV12) {
++      desc->layers[0].format = DRM_FORMAT_NV12;
++      desc->layers[0].nb_planes = 2;
++    } else if (sw_pix_fmt == AV_PIX_FMT_NV21) {
++      desc->layers[0].format = DRM_FORMAT_NV21;
++      desc->layers[0].nb_planes = 2;
++    } else {
++      desc->layers[0].format = DRM_FORMAT_YUV420;
++      desc->layers[0].nb_planes = 3;
++    }
++
++    for (int i = 0; i < desc->layers[0].nb_planes; i++) {
++      desc->layers[0].planes[i].object_index = 0;
++      desc->layers[0].planes[i].pitch = frameInfo.stVFrame.u32PlaneStride[i];
++      desc->layers[0].planes[i].offset = i == 0 ? 0 :
++          desc->layers[0].planes[i - 1].offset +
++          frameInfo.stVFrame.u32PlaneSize[i - 1];
++      desc->objects[0].size += frameInfo.stVFrame.u32PlaneSize[i];
++    }
++
++    ret = stcodec_ensure_hwframes(avctx, decoder, frame->width, frame->height);
++    if (ret < 0) {
++      av_buffer_unref(&framecontext->decoder_ref);
++      av_free(framecontext);
++      av_free(desc);
++      VDEC_ReleaseFrame(decoder->chnId, frameInfo.ulBufferId);
++      return ret;
++    }
++
++    frame->data[0] = (uint8_t*)desc;
++    frame->buf[0] = av_buffer_create((uint8_t*)desc, sizeof(*desc),
++                                     stcodec_release_drm_frame, framecontext,
++                                     AV_BUFFER_FLAG_READONLY);
++    if (!frame->buf[0]) {
++      av_buffer_unref(&framecontext->decoder_ref);
++      av_free(framecontext);
++      av_free(desc);
++      VDEC_ReleaseFrame(decoder->chnId, frameInfo.ulBufferId);
++      return AVERROR(ENOMEM);
++    }
++
++    frame->hw_frames_ctx = av_buffer_ref(decoder->frames_ref);
++    if (!frame->hw_frames_ctx) {
++      av_buffer_unref(&frame->buf[0]);
++      return AVERROR(ENOMEM);
+     }
+   } else {
+-    av_log(avctx, AV_LOG_ERROR, "Should not be here, ret = %d.\n", ret);
+-    ret = AVERROR(EAGAIN);
+-    goto fail;
++    return stcodec_export_sw_frame(avctx, frame, &frameInfo);
+   }
+ 
+   return 0;
+-
+-fail:
+-  if (mppframe) FRAME_Destory(mppframe);
+-  if (framecontext && framecontext->mpp_frame)
+-    FRAME_Destory(framecontext->mpp_frame);
+-  if (framecontext) av_buffer_unref(&framecontext->decoder_ref);
+-  if (framecontextref) av_buffer_unref(&framecontextref);
+-  if (desc) av_free(desc);
+-
+-  return ret;
+ }
+ 
++
+ static void stcodec_flush(AVCodecContext* avctx) {
+   STCODECDecodeContext* context = avctx->priv_data;
+   STCODECDecoder* decoder = (STCODECDecoder*)context->decoder_ref->data;
+   int ret = -1;
+ 
+-  av_log(avctx, AV_LOG_ERROR, "Flush.\n");
++  /* ff_decode_flush_buffers() only clears packets owned by AVCodecInternal.
++   * Drop the private packet retained during MPP input backpressure as well,
++   * otherwise a pre-seek packet can be submitted into the new timeline. */
++  av_packet_unref(&context->pending_pkt);
++  context->pending_pkt_valid = 0;
++
++  av_log(avctx, AV_LOG_DEBUG, "Flush.\n");
+ 
+-  ret = VDEC_Flush(decoder->mpp_vdec_ctx);
++  /* MPP serializes input/readout and preserves consumer-owned buffers across
++   * flush. The same API handles seek and restart after EOS. */
++  ret = VDEC_Flush(decoder->chnId);
+   if (ret)
+     av_log(avctx, AV_LOG_ERROR, "Failed to flush VDEC Channel (code = %d).\n",
+            ret);
+ 
+-  decoder->eos_reached = 0;
++  decoder->error = ret ? AVERROR_EXTERNAL : 0;
++  decoder->input_eof = 0;
++  decoder->eos_sent = 0;
++  decoder->output_eof = 0;
+   decoder->no_pts = 0;
+   decoder->first_packet = 1;
+-  decoder->first_frame = 0;
+-  decoder->duration = 0;
+   decoder->use_dts = 0;
+-  decoder->flushed = 1;
+ }
+ 
+ static const AVCodecHWConfigInternal* const stcodec_hw_configs[] = {
+-    HW_CONFIG_INTERNAL(DRM_PRIME), NULL};
++    HW_CONFIG_INTERNAL(DRM_PRIME),
++    &(const AVCodecHWConfigInternal) {
++        .public = {
++            .pix_fmt     = AV_PIX_FMT_DRM_PRIME,
++            .methods     = AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX,
++            .device_type = AV_HWDEVICE_TYPE_DRM,
++        },
++    },
++    NULL};
+ 
+ #define OFFSET(x) offsetof(STCODECDecodeContext, x)
+ #define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
+@@ -900,10 +922,8 @@ static const AVOption options[] = {{"scale",
+       .p.priv_class = &stcodec_##NAME##_dec_class,                            \
+       .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING |     \
+                         AV_CODEC_CAP_HARDWARE,                                \
+-      .p.pix_fmts =                                                           \
+-          (const enum AVPixelFormat[]){AV_PIX_FMT_DRM_PRIME, AV_PIX_FMT_NV12, \
+-                                       AV_PIX_FMT_NV21, AV_PIX_FMT_YUV420P,   \
+-                                       AV_PIX_FMT_NONE},                      \
++      .p.pix_fmts = stcodec_pix_fmts,                                         \
++      .caps_internal = FF_CODEC_CAP_INIT_CLEANUP,                             \
+       .hw_configs = stcodec_hw_configs,                                       \
+       .bsfs = BSFS,                                                           \
+       .p.wrapper_name = "stcodec",                                            \
+diff --git a/libavcodec/stcodecenc.c b/libavcodec/stcodecenc.c
+index 26c0ba7..ccfef94 100755
+--- a/libavcodec/stcodecenc.c
++++ b/libavcodec/stcodecenc.c
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include <drm_fourcc.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <linux/dma-buf.h>
+ #include <linux/dma-heap.h>
+@@ -44,9 +45,10 @@
+ #include "libavutil/log.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/mem.h"
+-#include "venc.h"
++#include "venc/venc_api.h"
++#include "sys/sys_api.h"
++#include "sys/vb_api.h"
+ 
+-#define PACKET_SIZE (2 * 1024 * 1024)
+ #define MAX_SUPPORT_WIDTH (4096)
+ #define MAX_SUPPORT_HEIGHT (4096)
+ #define MIN_SUPPORT_WIDTH (640)
+@@ -54,10 +56,10 @@
+ #define STRIDE_ALIGN (8)
+ 
+ typedef struct {
+-  MppVencCtx* mpp_venc_ctx;
+-  MppPacket* mpp_packet;
+-  MppFrame* mpp_frame;
+-  int id;
++  S32 chnId;
++  int runtime_initialized;
++  int enabled;
++  int draining;
+ } STCODECEncoder;
+ 
+ typedef struct {
+@@ -70,178 +72,189 @@ typedef struct {
+ static MppPixelFormat stcodec_get_pixelformat(AVCodecContext* avctx) {
+   switch (avctx->pix_fmt) {
+     case AV_PIX_FMT_NV12:
+-      return PIXEL_FORMAT_NV12;
++      return MPP_PIXEL_FORMAT_NV12;
+     case AV_PIX_FMT_NV21:
+-      return PIXEL_FORMAT_NV21;
++      return MPP_PIXEL_FORMAT_NV21;
+     case AV_PIX_FMT_YUV420P:
+-      return PIXEL_FORMAT_I420;
++      return MPP_PIXEL_FORMAT_I420;
+     case AV_PIX_FMT_DRM_PRIME:
+-      return PIXEL_FORMAT_NV12;
++      return MPP_PIXEL_FORMAT_NV12;
+     case AV_PIX_FMT_YUYV422:
+-      return PIXEL_FORMAT_YUYV;
++      return MPP_PIXEL_FORMAT_YUYV;
+     case AV_PIX_FMT_UYVY422:
+-      return PIXEL_FORMAT_UYVY;
++      return MPP_PIXEL_FORMAT_UYVY;
+     case AV_PIX_FMT_RGBA:
+-      return PIXEL_FORMAT_RGBA;
++      return MPP_PIXEL_FORMAT_RGBA;
+     case AV_PIX_FMT_ARGB:
+-      return PIXEL_FORMAT_ARGB;
++      return MPP_PIXEL_FORMAT_ARGB;
+     case AV_PIX_FMT_BGRA:
+-      return PIXEL_FORMAT_BGRA;
++      return MPP_PIXEL_FORMAT_BGRA;
+     case AV_PIX_FMT_ABGR:
+-      return PIXEL_FORMAT_ABGR;
++      return MPP_PIXEL_FORMAT_ABGR;
+     default:
+       av_log(avctx, AV_LOG_ERROR, "MPP do not support this pixel format.\n");
+-      return PIXEL_FORMAT_UNKNOWN;
++      return MPP_PIXEL_FORMAT_UNKNOWN;
+   }
+ }
+ 
+-static MppCodingType stcodec_get_codingtype(AVCodecContext* avctx) {
++static MppStreamCodecType stcodec_get_codingtype(AVCodecContext* avctx) {
+   switch (avctx->codec_id) {
+     case AV_CODEC_ID_H264:
+-      return CODING_H264;
++      return MPP_STREAM_CODEC_H264;
+     case AV_CODEC_ID_HEVC:
+-      return CODING_H265;
++      return MPP_STREAM_CODEC_H265;
+     case AV_CODEC_ID_VP8:
+-      return CODING_VP8;
++      return MPP_STREAM_CODEC_VP8;
+     case AV_CODEC_ID_VP9:
+-      return CODING_VP9;
++      return MPP_STREAM_CODEC_VP9;
+     case AV_CODEC_ID_MJPEG:
+-      return CODING_MJPEG;
++      return MPP_STREAM_CODEC_MJPEG;
+     default:
+       av_log(avctx, AV_LOG_ERROR, "MPP do not support this coding type.\n");
+-      return CODING_UNKNOWN;
++      return MPP_STREAM_CODEC_UNKNOWN;
+   }
+ }
+ 
+-static int get_stride(int width, int align) {
+-  return (width + align - 1) & (~(align - 1));
+-}
+-
+ static int stcodec_receive_packet(AVCodecContext* avctx, AVPacket* avpkt) {
+   STCODECEncodeContext* context = avctx->priv_data;
+   STCODECEncoder* encoder = (STCODECEncoder*)context->encoder_ref->data;
+-  int ret = -1;
+-  int index = -1;
+-  AVFrame* frame = av_frame_alloc();
++  VideoFrameInfo mppframe = {0};
++  StreamBufferInfo stream = {0};
++  AVFrame* frame = NULL;
++  int ret;
++  int packets;
++
++  if (encoder->draining)
++    goto output;
+ 
++  frame = av_frame_alloc();
++  if (!frame)
++    return AVERROR(ENOMEM);
+   ret = ff_encode_get_frame(avctx, frame);
+   if (ret < 0 && ret != AVERROR_EOF) {
+     av_log(avctx, AV_LOG_DEBUG, "ff_encode_get_frame fail, return.\n");
+-    return ret;
++    goto done;
+   }
+ 
++  mppframe.eFrameType = FRAME_TYPE_VENC;
++  mppframe.eModId = MPP_ID_VENC;
+   if (ret == AVERROR_EOF) {
+     av_log(avctx, AV_LOG_ERROR, "ff_encode_get_frame get EOS.\n");
+-    frame = NULL;
+-  }
+-
+-  if (frame != NULL) {
+-    FRAME_SetEos(encoder->mpp_frame, 0);
++    mppframe.stVFrame.u32FrameFlag = MPP_FRAME_FLAG_EOS;
++  } else {
+     if (frame->format == AV_PIX_FMT_NV12 || frame->format == AV_PIX_FMT_NV21) {
+-      FRAME_SetDataUsedNum(encoder->mpp_frame, 2);
+-      FRAME_SetDataPointer(encoder->mpp_frame, 0, frame->data[0]);
+-      FRAME_SetDataPointer(encoder->mpp_frame, 1, frame->data[1]);
++      mppframe.stVFrame.u32PlaneNum = 2;
+     } else if (frame->format == AV_PIX_FMT_YUV420P) {
+-      FRAME_SetDataUsedNum(encoder->mpp_frame, 3);
+-      FRAME_SetDataPointer(encoder->mpp_frame, 0, frame->data[0]);
+-      FRAME_SetDataPointer(encoder->mpp_frame, 1, frame->data[1]);
+-      FRAME_SetDataPointer(encoder->mpp_frame, 2, frame->data[2]);
++      mppframe.stVFrame.u32PlaneNum = 3;
+     } else if (frame->format == AV_PIX_FMT_YUYV422 ||
+                frame->format == AV_PIX_FMT_UYVY422 ||
+                frame->format == AV_PIX_FMT_RGBA ||
+                frame->format == AV_PIX_FMT_ARGB ||
+                frame->format == AV_PIX_FMT_BGRA ||
+                frame->format == AV_PIX_FMT_ABGR) {
+-      FRAME_SetDataUsedNum(encoder->mpp_frame, 1);
+-      FRAME_SetDataPointer(encoder->mpp_frame, 0, frame->data[0]);
++      mppframe.stVFrame.u32PlaneNum = 1;
+     } else if (frame->format == AV_PIX_FMT_DRM_PRIME) {
+-      void* vaddr =
+-          mmap(NULL, ((AVDRMFrameDescriptor*)(frame->data[0]))->objects[0].size,
+-               PROT_READ | PROT_WRITE, MAP_SHARED,
+-               ((AVDRMFrameDescriptor*)(frame->data[0]))->objects[0].fd, 0);
+-      FRAME_SetDataUsedNum(encoder->mpp_frame, 2);
+-      FRAME_SetDataPointer(encoder->mpp_frame, 0, (U8*)vaddr);
+-      FRAME_SetDataPointer(encoder->mpp_frame, 1,
+-                           ((U8*)vaddr) + frame->width * frame->height);
++      const AVDRMFrameDescriptor* desc = (const AVDRMFrameDescriptor*)frame->data[0];
++      U32 stride = FFALIGN(avctx->width, STRIDE_ALIGN);
++      size_t y_size = (size_t)stride * avctx->height;
++      if (!desc || desc->nb_objects != 1 || desc->nb_layers != 1 ||
++          desc->objects[0].fd < 0 ||
++          (desc->objects[0].format_modifier != DRM_FORMAT_MOD_LINEAR &&
++           desc->objects[0].format_modifier != DRM_FORMAT_MOD_INVALID) ||
++          desc->layers[0].format != DRM_FORMAT_NV12 || desc->layers[0].nb_planes != 2 ||
++          desc->layers[0].planes[0].object_index != 0 ||
++          desc->layers[0].planes[1].object_index != 0 ||
++          desc->layers[0].planes[0].offset != 0 ||
++          desc->layers[0].planes[1].offset != y_size ||
++          desc->layers[0].planes[0].pitch != stride ||
++          desc->layers[0].planes[1].pitch != stride ||
++          desc->objects[0].size < y_size + (size_t)stride * AV_CEIL_RSHIFT(avctx->height, 1)) {
++        ret = AVERROR(EINVAL);
++        goto done;
++      }
++      mppframe.stVFrame.u32PlaneNum = 2;
++      mppframe.stVFrame.u32Fd[0] = desc->objects[0].fd;
+     } else {
+       av_log(avctx, AV_LOG_ERROR, "Format(%d) not supported.", frame->format);
++      ret = AVERROR(EINVAL);
++      goto done;
+     }
+ 
+-    FRAME_SetID(encoder->mpp_frame, encoder->id);
+-    FRAME_SetPts(encoder->mpp_frame, frame->pts);
+-    encoder->id++;
+-    if (encoder->id == 12) encoder->id = 0;
+-    ret = VENC_SendInputFrame(encoder->mpp_venc_ctx,
+-                              FRAME_GetBaseData(encoder->mpp_frame));
+-    do {
+-      ret = VENC_GetOutputStreamBuffer(encoder->mpp_venc_ctx,
+-                                       PACKET_GetBaseData(encoder->mpp_packet));
+-      if (ret == MPP_OK) {
+-        av_new_packet(avpkt, PACKET_SIZE);
+-        avpkt->size = PACKET_GetLength(encoder->mpp_packet);
+-        avpkt->pts = PACKET_GetPts(encoder->mpp_packet);
+-        memcpy(avpkt->data, PACKET_GetDataPointer(encoder->mpp_packet),
+-               avpkt->size);
+-      }
+-    } while (ret != MPP_OK);
+-
+-    if (encoder->mpp_venc_ctx->stVencPara.eCodingType == CODING_VP8 ||
+-        encoder->mpp_venc_ctx->stVencPara.eCodingType == CODING_VP9) {
+-      do {
+-        ret = VENC_GetOutputStreamBuffer(
+-            encoder->mpp_venc_ctx, PACKET_GetBaseData(encoder->mpp_packet));
+-        if (ret == MPP_OK) {
+-          memcpy(avpkt->data + avpkt->size,
+-                 PACKET_GetDataPointer(encoder->mpp_packet),
+-                 PACKET_GetLength(encoder->mpp_packet));
+-          avpkt->size += PACKET_GetLength(encoder->mpp_packet);
+-        }
+-      } while (ret != MPP_OK);
++    if (frame->format != avctx->pix_fmt || frame->width != avctx->width ||
++        frame->height != avctx->height) {
++      ret = AVERROR(EINVAL);
++      goto done;
+     }
+-
+-    index = -1;
+-    do {
+-      index = VENC_ReturnInputFrame(encoder->mpp_venc_ctx, NULL);
+-      if (index >= 0) {
+-        av_log(avctx, AV_LOG_DEBUG, "One frame return.");
+-      }
+-    } while (index == -1);
+-  } else {
+-    FRAME_SetEos(encoder->mpp_frame, FRAME_EOS_WITHOUT_DATA);
+-    FRAME_SetID(encoder->mpp_frame, encoder->id);
+-    encoder->id++;
+-    if (encoder->id == 12) encoder->id = 0;
+-    ret = VENC_SendInputFrame(encoder->mpp_venc_ctx,
+-                              FRAME_GetBaseData(encoder->mpp_frame));
+-
+-    do {
+-      ret = VENC_GetOutputStreamBuffer(encoder->mpp_venc_ctx,
+-                                       PACKET_GetBaseData(encoder->mpp_packet));
+-      if (ret == MPP_OK || ret == MPP_CODER_EOS) {
+-        avpkt->size = PACKET_GetLength(encoder->mpp_packet);
+-        av_new_packet(avpkt, avpkt->size);
+-        memcpy(avpkt->data, PACKET_GetDataPointer(encoder->mpp_packet),
+-               avpkt->size);
+-      }
+-    } while (ret != MPP_OK && ret != MPP_CODER_EOS);
+-
+-    index = -1;
+-    do {
+-      index = VENC_ReturnInputFrame(encoder->mpp_venc_ctx, NULL);
+-      if (index >= 0) {
+-        av_log(avctx, AV_LOG_DEBUG, "One frame return.");
++    if (frame->format != AV_PIX_FMT_DRM_PRIME) {
++      for (int i = 0; i < mppframe.stVFrame.u32PlaneNum; i++) {
++        AVBufferRef* buffer = av_frame_get_plane_buffer(frame, i);
++        uintptr_t address = (uintptr_t)frame->data[i];
++        size_t offset, capacity;
++        if (!buffer || frame->linesize[i] <= 0) {
++          ret = AVERROR(EINVAL);
++          goto done;
++        }
++        offset = address - (uintptr_t)buffer->data;
++        capacity = buffer->size - offset;
++        for (int j = 0; j < mppframe.stVFrame.u32PlaneNum; j++) {
++          AVBufferRef* other = av_frame_get_plane_buffer(frame, j);
++          uintptr_t next = (uintptr_t)frame->data[j];
++          if (other && other->buffer == buffer->buffer && next > address)
++            capacity = FFMIN(capacity, next - address);
++        }
++        mppframe.stVFrame.ulPlaneVirAddr[i] = address;
++        mppframe.stVFrame.u32PlaneStride[i] = frame->linesize[i];
++        mppframe.stVFrame.u32PlaneSize[i] = FFMIN(capacity, UINT32_MAX);
+       }
+-    } while (index != -1);
++    }
++    mppframe.stVFrame.u64PTS = frame->pts;
+   }
+ 
+-  if (ret != AVERROR(EAGAIN)) av_frame_unref(frame);
+-
+-  if (ret == MPP_CODER_EOS) {
+-    av_log(avctx, AV_LOG_ERROR, "Get final EOS.\n");
+-    return AVERROR_EOF;
++  /* Sync replaces SendInputFrame + ReturnInputFrame and ends the input borrow. */
++  ret = VENC_SendFrameSync(encoder->chnId, &mppframe);
++  av_frame_free(&frame);
++  if (ret != ERR_VENC_OK) {
++    av_log(avctx, AV_LOG_ERROR, "VENC_SendFrameSync failed: %d.\n", ret);
++    return AVERROR_EXTERNAL;
++  }
++  if (mppframe.stVFrame.u32FrameFlag & MPP_FRAME_FLAG_EOS)
++    encoder->draining = 1;
++
++output:
++  /* VP8/VP9 return two partitions per input frame, as in the legacy API. */
++  packets = !encoder->draining &&
++      (avctx->codec_id == AV_CODEC_ID_VP8 || avctx->codec_id == AV_CODEC_ID_VP9) ? 2 : 1;
++  for (int i = 0; i < packets; i++) {
++    int offset = i ? avpkt->size : 0;
++    int release_ret;
++    ret = VENC_GetStream(encoder->chnId, &stream, (U32)-1);
++    if (ret == ERR_VENC_EOS) {
++      av_log(avctx, AV_LOG_ERROR, "Get final EOS.\n");
++      return AVERROR_EOF;
++    }
++    if (ret != ERR_VENC_OK) {
++      av_log(avctx, AV_LOG_ERROR, "VENC_GetStream failed: %d.\n", ret);
++      return AVERROR_EXTERNAL;
++    }
++    ret = i ? av_grow_packet(avpkt, stream.u32Size) : av_new_packet(avpkt, stream.u32Size);
++    if (ret >= 0) {
++      if (!i)
++        avpkt->pts = stream.u64PTS;
++      memcpy(avpkt->data + offset, stream.pu8Addr, stream.u32Size);
++    }
++    release_ret = VENC_ReleaseStream(encoder->chnId, &stream);
++    if (ret < 0)
++      return ret;
++    if (release_ret != ERR_VENC_OK) {
++      av_log(avctx, AV_LOG_ERROR, "VENC_ReleaseStream failed: %d.\n", release_ret);
++      return AVERROR_EXTERNAL;
++    }
+   }
+-
+   return 0;
++
++done:
++  av_frame_free(&frame);
++  return ret;
+ }
+ 
+ static av_cold int stcodec_close_encoder(AVCodecContext* avctx) {
+@@ -253,36 +266,57 @@ static av_cold int stcodec_close_encoder(AVCodecContext* avctx) {
+ 
+ static void stcodec_release_encoder(void* opaque, uint8_t* data) {
+   STCODECEncoder* encoder = (STCODECEncoder*)data;
++  int ret;
+   av_log(NULL, AV_LOG_ERROR, "Stcodec release encoder.\n");
+ 
+-  if (encoder->mpp_packet) {
+-    av_log(NULL, AV_LOG_ERROR, "Destory mpp packet.\n");
+-    PACKET_Free(encoder->mpp_packet);
+-    PACKET_Destory(encoder->mpp_packet);
+-    encoder->mpp_packet = NULL;
+-  }
+-
+-  if (encoder->mpp_frame) {
+-    av_log(NULL, AV_LOG_ERROR, "Destory mpp frame.\n");
+-    FRAME_Destory(encoder->mpp_frame);
+-    encoder->mpp_frame = NULL;
++  if (encoder->chnId >= 0) {
++    if (encoder->enabled) {
++      ret = VENC_DisableChn(encoder->chnId);
++      if (ret != ERR_VENC_OK) {
++        av_log(NULL, AV_LOG_ERROR, "VENC_DisableChn(%d) failed: %d\n",
++               encoder->chnId, ret);
++        goto done;
++      }
++      encoder->enabled = 0;
++    }
++    ret = VENC_DestroyChn(encoder->chnId);
++    if (ret != ERR_VENC_OK) {
++      av_log(NULL, AV_LOG_ERROR, "VENC_DestroyChn(%d) failed: %d\n",
++             encoder->chnId, ret);
++      goto done;
++    }
++    encoder->chnId = -1;
+   }
+ 
+-  if (encoder->mpp_venc_ctx) {
+-    av_log(NULL, AV_LOG_ERROR, "Destory mpp venc channel.\n");
+-    VENC_ResetChannel(encoder->mpp_venc_ctx);
+-    VENC_DestoryChannel(encoder->mpp_venc_ctx);
+-    encoder->mpp_venc_ctx = NULL;
++  /* Release this instance's initialization references only after its channel
++   * is gone. Retain the runtime if resource cleanup fails. */
++  if (encoder->runtime_initialized) {
++    ret = VENC_Exit();
++    if (ret != ERR_VENC_OK) {
++      av_log(NULL, AV_LOG_ERROR, "VENC_Exit failed: %d\n", ret);
++      goto done;
++    }
++    ret = VB_Exit();
++    if (ret != 0) {
++      av_log(NULL, AV_LOG_ERROR, "VB_Exit failed: %d\n", ret);
++      goto done;
++    }
++    ret = SYS_Exit();
++    if (ret != 0)
++      av_log(NULL, AV_LOG_ERROR, "SYS_Exit failed: %d\n", ret);
+   }
+ 
++done:
+   av_free(encoder);
+ }
+ 
+ static av_cold int stcodec_init_encoder(AVCodecContext* avctx) {
+   STCODECEncodeContext* context = avctx->priv_data;
+   STCODECEncoder* encoder = NULL;
+-
+-  MppCodingType codectype = CODING_UNKNOWN;
++  MppStreamCodecType codectype = MPP_STREAM_CODEC_UNKNOWN;
++  MppPixelFormat pixfmt = MPP_PIXEL_FORMAT_UNKNOWN;
++  VencChnAttr attr;
++  S32 chnId;
+   int ret;
+ 
+   if (avctx->width > MAX_SUPPORT_WIDTH || avctx->height > MAX_SUPPORT_HEIGHT ||
+@@ -291,8 +325,7 @@ static av_cold int stcodec_init_encoder(AVCodecContext* avctx) {
+            "Stcodec encoder do not support the size(%d x %d), too big or too "
+            "small.\n",
+            avctx->width, avctx->height);
+-    ret = AVERROR_UNKNOWN;
+-    goto fail;
++    return AVERROR(EINVAL);
+   }
+ 
+   av_log(avctx, AV_LOG_ERROR, "Use pixel format (%d).\n", avctx->pix_fmt);
+@@ -300,11 +333,10 @@ static av_cold int stcodec_init_encoder(AVCodecContext* avctx) {
+   // create a encoder and a ref to it
+   encoder = av_mallocz(sizeof(STCODECEncoder));
+   if (!encoder) {
+-    av_log(avctx, AV_LOG_ERROR,
+-           "Failed to av_mallocz stcodec encoder encoder.\n");
+-    ret = AVERROR(ENOMEM);
+-    goto fail;
++    av_log(avctx, AV_LOG_ERROR, "Failed to av_mallocz stcodec encoder.\n");
++    return AVERROR(ENOMEM);
+   }
++  encoder->chnId = -1;
+ 
+   context->encoder_ref =
+       av_buffer_create((uint8_t*)encoder, sizeof(*encoder),
+@@ -312,75 +344,78 @@ static av_cold int stcodec_init_encoder(AVCodecContext* avctx) {
+   if (!context->encoder_ref) {
+     av_log(avctx, AV_LOG_ERROR, "Failed to create ref of stcodec encoder.\n");
+     av_free(encoder);
+-    ret = AVERROR(ENOMEM);
+-    goto fail;
++    return AVERROR(ENOMEM);
+   }
+ 
+-  av_log(avctx, AV_LOG_DEBUG, "Initializing stcodec encoder.\n");
+-
+   codectype = stcodec_get_codingtype(avctx);
+-  if (codectype == CODING_UNKNOWN) {
++  if (codectype == MPP_STREAM_CODEC_UNKNOWN) {
+     av_log(avctx, AV_LOG_ERROR, "Unknown codec type (%d).\n", avctx->codec_id);
+-    av_free(encoder);
+-    ret = AVERROR_UNKNOWN;
++    ret = AVERROR(EINVAL);
+     goto fail;
+   }
+ 
+-  // Create the MPP context
+-  encoder->mpp_venc_ctx = VENC_CreateChannel();
+-  if (!encoder->mpp_venc_ctx) {
+-    av_log(avctx, AV_LOG_ERROR, "Failed to create stcodec venc channel.\n");
+-    av_free(encoder);
+-    ret = AVERROR_UNKNOWN;
++  pixfmt = stcodec_get_pixelformat(avctx);
++  if (pixfmt == MPP_PIXEL_FORMAT_UNKNOWN) {
++    av_log(avctx, AV_LOG_ERROR, "Unsupported pixel format (%d).\n",
++           avctx->pix_fmt);
++    ret = AVERROR(EINVAL);
+     goto fail;
+   }
+ 
+-  // set para
+-  encoder->mpp_venc_ctx->stVencPara.eCodingType = codectype;
+-  encoder->mpp_venc_ctx->stVencPara.nWidth = avctx->width;
+-  encoder->mpp_venc_ctx->stVencPara.nHeight = avctx->height;
+-  encoder->mpp_venc_ctx->stVencPara.nStride =
+-      get_stride(avctx->width, STRIDE_ALIGN);
+-  encoder->mpp_venc_ctx->stVencPara.PixelFormat =
+-      stcodec_get_pixelformat(avctx);
+-  encoder->mpp_venc_ctx->stVencPara.eFrameBufferType =
+-      MPP_FRAME_BUFFERTYPE_NORMAL_EXTERNAL;
+-  encoder->mpp_venc_ctx->eCodecType = CODEC_V4L2_LINLONV5V7;
+-
+-  // venc init
+-  ret = VENC_Init(encoder->mpp_venc_ctx);
+-  if (ret != MPP_OK) {
+-    av_log(avctx, AV_LOG_ERROR,
+-           "Failed to initialize stcodec venc (ret = %d).\n", ret);
+-    VENC_DestoryChannel(encoder->mpp_venc_ctx);
+-    av_free(encoder);
+-    ret = AVERROR_UNKNOWN;
++  ret = SYS_Init();
++  if (ret != 0) {
++    av_log(avctx, AV_LOG_ERROR, "SYS_Init failed: %d\n", ret);
++    ret = AVERROR_EXTERNAL;
+     goto fail;
+   }
+-
+-  // mpp packet init
+-  encoder->mpp_packet = PACKET_Create();
+-  if (!encoder->mpp_packet) {
+-    av_log(avctx, AV_LOG_ERROR, "Failed to initialize stcodec packet.\n");
+-    VENC_DestoryChannel(encoder->mpp_venc_ctx);
+-    av_free(encoder);
+-    ret = AVERROR_UNKNOWN;
++  ret = VB_Init();
++  if (ret != 0) {
++    SYS_Exit();
++    av_log(avctx, AV_LOG_ERROR, "VB_Init failed: %d\n", ret);
++    ret = AVERROR_EXTERNAL;
+     goto fail;
+   }
+-  PACKET_Alloc(encoder->mpp_packet, PACKET_SIZE);
+-
+-  // mpp frame init
+-  encoder->mpp_frame = FRAME_Create();
+-  if (!encoder->mpp_frame) {
+-    av_log(avctx, AV_LOG_ERROR, "Failed to initialize stcodec frame.\n");
+-    PACKET_Destory(encoder->mpp_packet);
+-    VENC_DestoryChannel(encoder->mpp_venc_ctx);
+-    av_free(encoder);
+-    ret = AVERROR_UNKNOWN;
++  /* Requires reference-counted VENC_Init: every success owns one reference. */
++  ret = VENC_Init();
++  if (ret != ERR_VENC_OK) {
++    VB_Exit();
++    SYS_Exit();
++    av_log(avctx, AV_LOG_ERROR, "VENC_Init failed: %d\n", ret);
++    ret = AVERROR_EXTERNAL;
++    goto fail;
++  }
++  encoder->runtime_initialized = 1;
++
++  // Configure and create the VENC channel.
++  memset(&attr, 0, sizeof(attr));
++  attr.eCodecType = codectype;
++  attr.eInputPixelFormat = pixfmt;
++  attr.u32Width = avctx->width;
++  attr.u32Height = avctx->height;
++  attr.u32Align = STRIDE_ALIGN;
++  attr.eFrameBufMode = avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME ?
++      VENC_FRAME_BUF_DMABUF_EXTERNAL : VENC_FRAME_BUF_USERPTR_EXTERNAL;
++
++  for (chnId = 0; chnId < VENC_MAX_CHN; chnId++) {
++    ret = VENC_CreateChn(chnId, &attr);
++    if (ret != ERR_VENC_BUSY)
++      break;
++  }
++  if (ret != ERR_VENC_OK) {
++    av_log(avctx, AV_LOG_ERROR, "VENC_CreateChn failed: %d.\n", ret);
++    ret = AVERROR_EXTERNAL;
++    goto fail;
++  }
++
++  encoder->chnId = chnId;
++  ret = VENC_EnableChn(encoder->chnId);
++  if (ret != ERR_VENC_OK) {
++    av_log(avctx, AV_LOG_ERROR, "VENC_EnableChn failed: %d.\n", ret);
++    ret = AVERROR_EXTERNAL;
+     goto fail;
+   }
+ 
+-  encoder->id = 0;
++  encoder->enabled = 1;
+ 
+   av_log(avctx, AV_LOG_ERROR, "Initialized successfully.\n");
+   return 0;
