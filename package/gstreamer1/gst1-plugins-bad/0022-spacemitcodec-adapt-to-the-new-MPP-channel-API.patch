@@ -1,0 +1,2099 @@
+From 2c1013afe96f0f711e92c0f5816f0d7a8d69f8d3 Mon Sep 17 00:00:00 2001
+From: mengbinghan <mmmeng866@gmail.com>
+Date: Sat, 21 Nov 2026 15:53:02 +0800
+Subject: [PATCH] spacemitcodec: adapt to the new MPP channel API
+
+---
+ ext/spacemit/spacemitcodec/gstspacemitdec.c | 499 +++++++------
+ ext/spacemit/spacemitcodec/gstspacemitdec.h |  13 +-
+ ext/spacemit/spacemitcodec/gstspacemitenc.c | 765 +++++++++++---------
+ ext/spacemit/spacemitcodec/gstspacemitenc.h |  21 +-
+ 4 files changed, 713 insertions(+), 585 deletions(-)
+
+diff --git a/ext/spacemit/spacemitcodec/gstspacemitdec.c b/ext/spacemit/spacemitcodec/gstspacemitdec.c
+index 5830ef6..373faed 100644
+--- a/ext/spacemit/spacemitcodec/gstspacemitdec.c
++++ b/ext/spacemit/spacemitcodec/gstspacemitdec.c
+@@ -26,7 +26,10 @@
+ #include <gst/gst.h>
+ #include <gst/video/video.h>
+ #include <gst/video/gstvideodecoder.h>
++#include <errno.h>
+ #include "gstspacemitdec.h"
++#include "sys/sys_api.h"
++#include "sys/vb_api.h"
+ 
+ GST_DEBUG_CATEGORY_STATIC (gst_spacemitdec_debug_category);
+ #define GST_CAT_DEFAULT gst_spacemitdec_debug_category
+@@ -46,6 +49,45 @@ GST_DEBUG_CATEGORY_STATIC (gst_spacemitdec_debug_category);
+ #define STRIDE_ALIGN (4)
+ #define GST_ALIGN_UP(x, align) ((x + (align - 1)) & ~(align - 1))
+ 
++struct _SpacemitDecChannel {
++    gint refs;
++    gint chn_id;
++    gboolean runtime_initialized;
++    gboolean enabled;
++};
++
++typedef struct {
++    SpacemitDecChannel *channel;
++    UL buffer_id;
++} SpacemitDecFrameRelease;
++
++static GMutex vdec_channel_lock;
++
++static void
++gst_spacemitdec_channel_unref(SpacemitDecChannel *channel)
++{
++    gint ret = 0;
++
++    if (!channel || !g_atomic_int_dec_and_test(&channel->refs))
++        return;
++    g_mutex_lock(&vdec_channel_lock);
++    if (channel->enabled)
++        ret = VDEC_DisableChn(channel->chn_id);
++    if (!ret && channel->chn_id >= 0)
++        ret = VDEC_DestroyChn(channel->chn_id);
++    if (!ret && channel->runtime_initialized) {
++        ret = VDEC_Exit();
++        if (!ret)
++            ret = VB_Exit();
++        if (!ret)
++            ret = SYS_Exit();
++    }
++    if (ret)
++        GST_ERROR("MPP channel teardown failed: %d", ret);
++    g_mutex_unlock(&vdec_channel_lock);
++    g_free(channel);
++}
++
+ /* prototypes */
+ static void gst_spacemitdec_set_property (GObject * object,
+     guint property_id, const GValue * value, GParamSpec * pspec);
+@@ -60,6 +102,7 @@ static gboolean gst_spacemitdec_flush(GstVideoDecoder * decoder);
+ static GstFlowReturn gst_spacemitdec_finish(GstVideoDecoder *decoder);
+ static GstFlowReturn gst_spacemitdec_handle_frame(GstVideoDecoder *decoder, GstVideoCodecFrame *frame);
+ static gboolean gst_spacemitdec_decide_allocation(GstVideoDecoder *decoder, GstQuery *query);
++static gboolean gst_spacemitdec_negotiate(GstSpacemitDec *thiz);
+ static GstStateChangeReturn gst_spacemitdec_dec_change_state (GstElement * element, GstStateChange transition);
+ static GstFlowReturn gst_spacemitdec_parse (GstVideoDecoder * bdec, GstVideoCodecFrame * frame, GstAdapter * adapter, gboolean at_eos);
+ 
+@@ -218,7 +261,7 @@ static void gst_spacemitdec_class_init(GstSpacemitDecClass * klass)
+   g_object_class_install_property (gobject_class, PROP_CODE_TYPE,
+       g_param_spec_uint ("code-type", "code type",
+           "Codec selection to work",
+-          CODEC_OPENH264, 1023, CODEC_SFOMX,
++          0, 1023, 0,
+           (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+   g_object_class_install_property (gobject_class, PROP_DOWNSCALE,
+       g_param_spec_uint ("downscale", "downscale",
+@@ -228,7 +271,7 @@ static void gst_spacemitdec_class_init(GstSpacemitDecClass * klass)
+   g_object_class_install_property (gobject_class, PROP_CODE_YUV_FORMAT,
+       g_param_spec_uint ("code-yuv-format", "code yuv format",
+           "Decode the generated yuv format",
+-          PIXEL_FORMAT_UNKNOWN, PIXEL_FORMAT_MAX - 1, PIXEL_FORMAT_NV12,
++          MPP_PIXEL_FORMAT_UNKNOWN, MPP_PIXEL_FORMAT_MAX - 1, MPP_PIXEL_FORMAT_NV12,
+           (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+   g_object_class_install_property (gobject_class, PROP_SAVE_DEC_IMAGE,
+       g_param_spec_boolean ("save-dec-images", "save dec images",
+@@ -247,13 +290,12 @@ static void gst_spacemitdec_init (GstSpacemitDec * thiz)
+   GST_DEBUG_OBJECT (thiz, "start init");
+ 
+   thiz->pool = NULL;
+-  thiz->ctx = NULL;
+   thiz->width = 1280;
+   thiz->height = 720;
+-  thiz->eCodecType = CODEC_V4L2_LINLONV5V7;
+-  thiz->eCodingType = CODING_H264;
++  thiz->eCodecType = 0;
++  thiz->eCodingType = MPP_STREAM_CODEC_H264;
+   thiz->downscale = 1;
+-  thiz->eOutputPixelFormat = PIXEL_FORMAT_NV12;
++  thiz->eOutputPixelFormat = MPP_PIXEL_FORMAT_NV12;
+   thiz->dec_nonblock = TRUE;
+   thiz->req_nonblock = TRUE;
+   thiz->wait_reschange = TRUE;
+@@ -343,14 +385,18 @@ gst_spacemitdec_finalize (GObject * object)
+ 
+   G_OBJECT_CLASS (gst_spacemitdec_parent_class)->finalize (object);
+ }
+-MppVdecCtx *gctx = NULL;
+ static gboolean gst_spacemitdec_start (GstVideoDecoder * decoder)
+ {
+ 	GstSpacemitDec *thiz = GST_SPACEMITDEC (decoder);
++  gint ret;
+ 
+   GST_DEBUG_OBJECT (thiz, "in start !");
+ 
+-  thiz->mppframe = NULL;
++  memset (&thiz->mppframe, 0, sizeof (thiz->mppframe));
++  memset (&thiz->attr, 0, sizeof (thiz->attr));
++  thiz->channel_created = FALSE;
++  thiz->channel_enabled = FALSE;
++  thiz->chn_id = -1;
+   thiz->downstream_flow_ret = GST_FLOW_OK;
+   thiz->cur_frame_number = -1;
+   thiz->handle_frames = 0;
+@@ -363,21 +409,41 @@ static gboolean gst_spacemitdec_start (GstVideoDecoder * decoder)
+   thiz->parse_entropy_len = 0;
+   thiz->parse_resync = FALSE;
+ 
+-  thiz->ctx = VDEC_CreateChannel ();
+-  GST_DEBUG_OBJECT (thiz, "start ctx %p", thiz->ctx);
+-
+-  gctx = thiz->ctx;
+-  thiz->mpppacket = PACKET_Create ();
+-  if (!thiz->mpppacket) {
+-    GST_ERROR_OBJECT (thiz, "can not alloc for mpp structure, please check !");
+-    return FALSE;
+-  }
+-  thiz->ctx->eCodecType = thiz->eCodecType;
++    thiz->channel = g_new0(SpacemitDecChannel, 1);
++    thiz->channel->refs = 1;
++    thiz->channel->chn_id = -1;
++    g_mutex_lock(&vdec_channel_lock);
++    ret = SYS_Init();
++    if (ret)
++        goto fail_sys;
++    ret = VB_Init();
++    if (ret)
++        goto fail_vb;
++    ret = VDEC_Init();
++    if (ret)
++        goto fail_vdec;
++    thiz->channel->runtime_initialized = TRUE;
++    g_mutex_unlock(&vdec_channel_lock);
+   thiz->status = DECODER_CREATE;
+ 
+   GST_DEBUG_OBJECT (thiz, "finish start ! (%d)", thiz->save_dec);
+ 
+-	return TRUE;
++    return TRUE;
++
++fail_vdec:
++    VB_Exit();
++fail_vb:
++    SYS_Exit();
++fail_sys:
++    g_mutex_unlock(&vdec_channel_lock);
++    GST_ERROR_OBJECT(thiz, "MPP runtime initialization failed: %d", ret);
++    g_free(thiz->channel);
++    thiz->channel = NULL;
++    if (thiz->fb) {
++        fclose(thiz->fb);
++        thiz->fb = NULL;
++    }
++    return FALSE;
+ }
+ 
+ static gboolean gst_spacemitdec_stop(GstVideoDecoder * decoder)
+@@ -393,33 +459,29 @@ static gboolean gst_spacemitdec_stop(GstVideoDecoder * decoder)
+   thiz->parse_resync = FALSE;
+   thiz->saw_header = FALSE;
+ 
+-  GST_DEBUG_OBJECT (thiz, "start stop %p, %p", thiz->ctx, thiz->mpppacket);
++  GST_DEBUG_OBJECT (thiz, "start stop chn:%d created:%d enabled:%d",
++      thiz->chn_id, thiz->channel_created, thiz->channel_enabled);
+ 
+-  VDEC_DestoryChannel (thiz->ctx);
+-  thiz->ctx = gctx = NULL;
+-
+-  PACKET_Destory(thiz->mpppacket);
+-  thiz->mpppacket = NULL;
++    thiz->exit_flag = TRUE;
++    gst_pad_stop_task(decoder->srcpad);
++    gst_spacemitdec_channel_unref(thiz->channel);
++    thiz->channel = NULL;
++    thiz->chn_id = -1;
++    thiz->channel_created = FALSE;
++    thiz->channel_enabled = FALSE;
+ 
+   thiz->status = DECODER_DESTORY;
+-  if (!(gst_pad_get_task_state ((decoder)->srcpad) == GST_TASK_STARTED)) {
+-    GST_DEBUG_OBJECT (thiz, "finish stop");
+-    return TRUE;
+-  }
+-  thiz->exit_flag = TRUE;
+-  gst_pad_stop_task (decoder->srcpad);
+-  GST_DEBUG_OBJECT (thiz, "finish stop222");
+-
+-	return TRUE;
++  GST_DEBUG_OBJECT (thiz, "finish stop");
++  return TRUE;
+ }
+-static MppCodingType
++static MppStreamCodecType
+ gst_change_mpp_ecoding_type (GstStructure * s)
+ {
+   if (gst_structure_has_name (s, "video/x-h264"))
+-    return CODING_H264;
++    return MPP_STREAM_CODEC_H264;
+ 
+   if (gst_structure_has_name (s, "video/x-h265"))
+-    return CODING_H265;
++    return MPP_STREAM_CODEC_H265;
+ 
+   if (gst_structure_has_name (s, "video/mpeg")) {
+       const GValue *value;
+@@ -427,94 +489,107 @@ gst_change_mpp_ecoding_type (GstStructure * s)
+       value = gst_structure_get_value (s, "mpegversion");
+       if (!value || !G_VALUE_HOLDS_INT (value)) {
+         GST_ERROR ("Failed to get mpegversion");
+-        return CODING_UNKNOWN;
++        return MPP_STREAM_CODEC_UNKNOWN;
+       }
+       if (g_value_get_int (value) == 4)
+-        return CODING_MPEG4;
++        return MPP_STREAM_CODEC_MPEG4;
+       else if (g_value_get_int (value) == 2)
+-        return CODING_MPEG2;
++        return MPP_STREAM_CODEC_MPEG2;
+       else if (g_value_get_int (value) == 1) {
+         GST_ERROR ("no support now!!!");
+-        return CODING_MPEG1;
++        return MPP_STREAM_CODEC_MPEG1;
+       } else {
+-        return CODING_UNKNOWN;
++        return MPP_STREAM_CODEC_UNKNOWN;
+       }
+   }
+ 
+   if (gst_structure_has_name (s, "video/x-divx")) {
+-    return CODING_MPEG4;
++    return MPP_STREAM_CODEC_MPEG4;
+   }
+ 
+   if (gst_structure_has_name (s, "image/jpeg"))
+-    return CODING_MJPEG;
++    return MPP_STREAM_CODEC_MJPEG;
+ 
+   if (gst_structure_has_name (s, "video/x-vp8"))
+-    return CODING_VP8;
++    return MPP_STREAM_CODEC_VP8;
+ 
+   if (gst_structure_has_name (s, "video/x-vp9"))
+-    return CODING_VP9;
++    return MPP_STREAM_CODEC_VP9;
+ 
+-  return CODING_UNKNOWN;
++  return MPP_STREAM_CODEC_UNKNOWN;
+ }
+ static gboolean
+ gst_spacemitdec_init_decoder (GstSpacemitDec * thiz)
+ {
+   GstStructure *structure;
+-  gboolean ret = TRUE;
++  gint ret = ERR_VDEC_OK;
+ 
+-  if (thiz->status == DECODER_INIT)
++  if (thiz->channel_created)
+     return TRUE;
+ 
+   structure = gst_caps_get_structure (thiz->input_state->caps, 0);
+   thiz->eCodingType = gst_change_mpp_ecoding_type (structure);
+-  if(thiz->eCodingType == CODING_UNKNOWN) {
++  if(thiz->eCodingType == MPP_STREAM_CODEC_UNKNOWN) {
+     GST_ERROR_OBJECT(thiz, "error! no support eCodingType, structure: %" GST_PTR_FORMAT, structure);
+     return FALSE;
+   }
+ 
+-  if (thiz->ctx->eCodecType == CODEC_SFOMX ||
+-      thiz->ctx->eCodecType == CODEC_OPENH264 ||
+-      thiz->ctx->eCodecType == CODEC_FAKEDEC ||
+-      thiz->ctx->eCodecType == CODEC_V4L2_LINLONV5V7) {
+-    thiz->width = thiz->input_state->info.width;
+-    thiz->height = thiz->input_state->info.height;
+-    memset(&(thiz->ctx->stVdecPara), 0, sizeof(MppVdecPara));
+-    thiz->ctx->stVdecPara.eCodingType = thiz->eCodingType;
+-    thiz->ctx->stVdecPara.nWidth = thiz->width;
+-    thiz->ctx->stVdecPara.nHeight = thiz->height;
+-    thiz->ctx->stVdecPara.nAlign = STRIDE_ALIGN;
+-    thiz->ctx->stVdecPara.eOutputPixelFormat = thiz->eOutputPixelFormat;
+-    thiz->ctx->eCodecType = thiz->eCodecType;
+-    thiz->ctx->stVdecPara.nScale = thiz->downscale;
+-    thiz->ctx->stVdecPara.nHorizonScaleDownRatio = 1;
+-    thiz->ctx->stVdecPara.nVerticalScaleDownRatio = 1;
+-    thiz->ctx->stVdecPara.nRotateDegree = 0;
+-    thiz->ctx->stVdecPara.bThumbnailMode = 0;
+-    thiz->ctx->stVdecPara.bIsInterlaced = MPP_FALSE;
+-    if (srcpad_can_dmabuf(thiz))
+-      thiz->ctx->stVdecPara.eFrameBufferType = MPP_FRAME_BUFFERTYPE_DMABUF_INTERNAL;
+-    else
+-      thiz->ctx->stVdecPara.eFrameBufferType = MPP_FRAME_BUFFERTYPE_NORMAL_INTERNAL;
+-    thiz->ctx->stVdecPara.bInputBlockModeEnable = MPP_TRUE;
+-    thiz->ctx->stVdecPara.bOutputBlockModeEnable = MPP_TRUE;
+-    GST_DEBUG_OBJECT (thiz, "spacemitdec set eCodecType is %d, downscale:%u, eCodingType:%d, buffertype:%d",
+-       thiz->ctx->eCodecType, thiz->downscale, thiz->eCodingType, thiz->ctx->stVdecPara.eFrameBufferType);
++  thiz->width = thiz->input_state->info.width;
++  thiz->height = thiz->input_state->info.height;
++  memset (&thiz->attr, 0, sizeof (thiz->attr));
++  thiz->attr.eCodecType = thiz->eCodingType;
++  thiz->attr.eOutputPixelFormat = thiz->eOutputPixelFormat;
++  thiz->attr.u32Align = STRIDE_ALIGN;
++  thiz->attr.u32Width = thiz->width;
++  thiz->attr.u32Height = thiz->height;
++  thiz->attr.bIsInterlaced = MPP_FALSE;
++  thiz->attr.bIsFrameReordering = MPP_TRUE;
++  thiz->attr.u32RotateDegree = 0;
++  thiz->attr.bDispErrorFrame = MPP_TRUE;
++  thiz->attr.eOutputMode = VDEC_OUTPUT_PULL;
++  if (thiz->downscale > 1) {
++    thiz->attr.stScale.bScaleEnable = MPP_TRUE;
++    thiz->attr.stScale.u32Align = STRIDE_ALIGN;
++    thiz->attr.stScale.u32Width = GST_ALIGN_UP (thiz->width / thiz->downscale, STRIDE_ALIGN);
++    thiz->attr.stScale.u32Height = GST_ALIGN_UP (thiz->height / thiz->downscale, STRIDE_ALIGN);
++  }
+ 
+-    ret = VDEC_Init (thiz->ctx);
+-    if (ret) {
+-      GST_ERROR_OBJECT (thiz, "mpp VDEC_Init error, please check !");
+-      return FALSE;
++  g_mutex_lock (&vdec_channel_lock);
++  for (gint i = 0; i < VDEC_MAX_CHN; i++) {
++    gint chn_id = i;
++    ret = VDEC_CreateChn (chn_id, &thiz->attr);
++    if (ret == ERR_VDEC_OK) {
++      thiz->chn_id = chn_id;
++      thiz->channel_created = TRUE;
++      thiz->channel->chn_id = chn_id;
++      break;
+     }
++    if (ret != ERR_VDEC_BUSY)
++        break;
++  }
++  g_mutex_unlock (&vdec_channel_lock);
+ 
+-    // if (thiz->eCodecType == CODEC_V4L2_LINLONV5V7)
+-    //   thiz->wait_reschange = TRUE;
+-  } else {
+-    GST_ERROR_OBJECT (thiz, "no supprot this eCodecType: %d", thiz->ctx->eCodecType);
++  if (!thiz->channel_created) {
++    GST_ERROR_OBJECT (thiz, "mpp VDEC_CreateChn failed: %d", ret);
+     return FALSE;
+   }
+ 
+-  thiz->buffertype = thiz->ctx->stVdecPara.eFrameBufferType;
++  ret = VDEC_EnableChn (thiz->chn_id);
++  if (ret != ERR_VDEC_OK) {
++    GST_ERROR_OBJECT (thiz, "mpp VDEC_EnableChn(%d) failed: %d", thiz->chn_id, ret);
++    VDEC_DestroyChn (thiz->chn_id);
++    thiz->channel_created = FALSE;
++    thiz->chn_id = -1;
++    thiz->channel->chn_id = -1;
++    return FALSE;
++  }
++
++  thiz->channel_enabled = TRUE;
++  thiz->channel->enabled = TRUE;
++  thiz->buffertype = srcpad_can_dmabuf (thiz);
+   thiz->status = DECODER_INIT;
++  GST_DEBUG_OBJECT (thiz, "spacemitdec enabled chn:%d downscale:%u eCodingType:%d dmabuf:%d",
++      thiz->chn_id, thiz->downscale, thiz->eCodingType, thiz->buffertype);
+   return TRUE;
+ }
+ 
+@@ -536,7 +611,7 @@ static gboolean gst_spacemitdec_set_format(GstVideoDecoder * decoder, GstVideoCo
+   if (!gst_spacemitdec_init_decoder(thiz))
+     return FALSE;
+ 
+-  if (thiz->eCodingType == CODING_MJPEG) {
++  if (thiz->eCodingType == MPP_STREAM_CODEC_MJPEG) {
+     structure = gst_caps_get_structure (state->caps, 0);
+ 
+     if (gst_structure_has_field(structure, "parsed"))
+@@ -567,7 +642,7 @@ gst_spacemitdec_flush (GstVideoDecoder * decoder)
+ 
+   thiz->flushing = TRUE;
+ 
+-  VDEC_ResetChannel(thiz->ctx);
++  VDEC_Reset(thiz->chn_id);
+ 
+   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+ 
+@@ -601,13 +676,13 @@ static int mpp_format_change_to_gst(MppPixelFormat eOutputPixelFormat)
+   GstVideoFormat format;
+ 
+   switch(eOutputPixelFormat){
+-    case PIXEL_FORMAT_I420:
++    case MPP_PIXEL_FORMAT_I420:
+       format = GST_VIDEO_FORMAT_I420;
+       break;
+-    case PIXEL_FORMAT_NV21:
++    case MPP_PIXEL_FORMAT_NV21:
+       format = GST_VIDEO_FORMAT_NV21;
+       break;
+-    case PIXEL_FORMAT_NV12:
++    case MPP_PIXEL_FORMAT_NV12:
+       format = GST_VIDEO_FORMAT_NV12;
+       break;
+     default:
+@@ -675,7 +750,7 @@ save_decoder_images_for_test (GstVideoDecoder * decoder, GstBuffer *outbuf)
+   }
+ 
+   for (p = 0; p < GST_VIDEO_INFO_N_PLANES (vinfo); p++) {
+-    data = (U8*)FRAME_GetDataPointer(thiz->mppframe, p);
++    data = (const guint8 *) thiz->mppframe.stVFrame.ulPlaneVirAddr[p];
+     //  data = GST_VIDEO_FRAME_PLANE_DATA (&video_frame, p);
+ 
+     for (h = 0; h < dst_height[p]; h++) {
+@@ -694,14 +769,12 @@ save_decoder_images_for_test (GstVideoDecoder * decoder, GstBuffer *outbuf)
+ static void
+ decoder_memory_release (void *data)
+ {
+-  MppFrame * mppframe = (MppFrame *) data;
+-  GST_DEBUG ("release a mppframe id:%d fd:%d", FRAME_GetID(mppframe), FRAME_GetFD(mppframe, 0));
+-
+-  if (gctx == NULL) //for gtkglsink playbin exit
+-    GST_ERROR ("the mppframe id:%d fd:%d is leakage??", FRAME_GetID(mppframe), FRAME_GetFD(mppframe, 0));
+-  else
+-    VDEC_ReturnOutputFrame(gctx, FRAME_GetBaseData(mppframe));
+-  FRAME_Destory(mppframe);
++  SpacemitDecFrameRelease *release = (SpacemitDecFrameRelease *) data;
++  GST_DEBUG ("release decoded frame chn:%d buffer:%" G_GUINT64_FORMAT,
++      release->channel->chn_id, (guint64) release->buffer_id);
++    VDEC_ReleaseFrame(release->channel->chn_id, release->buffer_id);
++    gst_spacemitdec_channel_unref(release->channel);
++    g_free(release);
+ }
+ 
+ static GstFlowReturn
+@@ -710,32 +783,38 @@ gst_spacemitdec_fill_output_buffer (GstVideoDecoder * decoder,
+ {
+   GstSpacemitDec *thiz = GST_SPACEMITDEC (decoder);
+   GstFlowReturn flow_status = GST_FLOW_OK;
+-  GstBuffer *outbuf;
+-  GstBufferPoolAcquireParams params = { 0, };
+-  GstMemory *mem;
+-  gint32 id = -1;
+-  gint32 fd = -1;
++  GstMemory *mem = NULL;
++  gint32 id = thiz->mppframe.u32Idx;
++  gint32 fd = (gint32) thiz->mppframe.stVFrame.u32Fd[0];
+   GstBuffer *newbuf;
+-  GstVideoMeta *video_meta;
++  gsize frame_size = thiz->mppframe.stVFrame.u32TotalSize;
++  SpacemitDecFrameRelease *release;
+ 
+-  id = FRAME_GetID(thiz->mppframe);
+-  fd = FRAME_GetFD(thiz->mppframe, 0);
+-  GST_DEBUG_OBJECT (thiz, "get mppframe id:%d fd:%d, mppframe nDataUsedNum:%d", id, fd, FRAME_GetDataUsedNum(thiz->mppframe));
++  if (frame_size == 0)
++    frame_size = GST_ALIGN_UP(thiz->width, STRIDE_ALIGN) * thiz->height * 3 / 2;
+ 
+-  if (thiz->buffertype == MPP_FRAME_BUFFERTYPE_DMABUF_INTERNAL) {
++  GST_DEBUG_OBJECT (thiz, "get mppframe id:%d fd:%d buffer:%" G_GUINT64_FORMAT,
++      id, fd, (guint64) thiz->mppframe.ulBufferId);
++
++  if (thiz->buffertype && fd >= 0) {
+     newbuf = gst_buffer_new ();
+     mem = gst_dmabuf_allocator_alloc_with_flags (thiz->allocator, fd,
+-      GST_ALIGN_UP(thiz->width, STRIDE_ALIGN) * thiz->height * 1.5,
++      frame_size,
+       GST_FD_MEMORY_FLAG_DONT_CLOSE);
+-    gst_mini_object_set_qdata (GST_MINI_OBJECT (mem), GST_SPACEMIT_DEC_DMABUF_MEMORY_QUARK, thiz->mppframe, decoder_memory_release);
++    release = g_new0 (SpacemitDecFrameRelease, 1);
++    release->channel = thiz->channel;
++    g_atomic_int_inc(&release->channel->refs);
++    release->buffer_id = thiz->mppframe.ulBufferId;
++    gst_mini_object_set_qdata (GST_MINI_OBJECT (mem),
++        GST_SPACEMIT_DEC_DMABUF_MEMORY_QUARK, release, decoder_memory_release);
+     gst_buffer_append_memory (newbuf, mem);
+   } else {
+     guint8 *ptr = (guint8 *)g_malloc(
+       GST_ALIGN_UP(thiz->width, STRIDE_ALIGN) * thiz->height * 1.5);
+-    memcpy (ptr, FRAME_GetDataPointer(thiz->mppframe, 0),
++    memcpy (ptr, (gpointer) thiz->mppframe.stVFrame.ulPlaneVirAddr[0],
+       GST_ALIGN_UP(thiz->width, STRIDE_ALIGN) * thiz->height);
+     memcpy (ptr + GST_ALIGN_UP(thiz->width, STRIDE_ALIGN) * thiz->height,
+-      FRAME_GetDataPointer(thiz->mppframe, 1),
++      (gpointer) thiz->mppframe.stVFrame.ulPlaneVirAddr[1],
+       GST_ALIGN_UP(thiz->width, STRIDE_ALIGN) * thiz->height / 2);
+ 
+     newbuf = gst_buffer_new_wrapped_full ((GstMemoryFlags)
+@@ -744,8 +823,7 @@ gst_spacemitdec_fill_output_buffer (GstVideoDecoder * decoder,
+       GST_ALIGN_UP(thiz->width, STRIDE_ALIGN) * thiz->height * 1.5, 0,
+       GST_ALIGN_UP(thiz->width, STRIDE_ALIGN) * thiz->height * 1.5, ptr,
+       (GDestroyNotify) g_free);
+-    VDEC_ReturnOutputFrame(thiz->ctx, FRAME_GetBaseData(thiz->mppframe));
+-    FRAME_Destory(thiz->mppframe);
++    VDEC_ReleaseFrame (thiz->chn_id, thiz->mppframe.ulBufferId);
+   }
+   *output_buffer = newbuf;
+   GST_DEBUG_OBJECT (thiz, "finish buffer %p fill, mem:%p", newbuf, mem);
+@@ -754,88 +832,48 @@ gst_spacemitdec_fill_output_buffer (GstVideoDecoder * decoder,
+     flow_status = save_decoder_images_for_test (decoder, newbuf);
+ 
+ done:
+-  thiz->mppframe = NULL;
++  memset (&thiz->mppframe, 0, sizeof (thiz->mppframe));
+   return flow_status;
+ }
+ 
+ static gint32 gst_spacemitdec_request_frame (GstSpacemitDec *thiz)
+ {
+-  MppFrame *mppframe = NULL;
+-  gint32 ret;
+-  static guint count = 0;
+-  guint8 *data = NULL;
+-
+-  mppframe = FRAME_Create();
+-  if (!mppframe) {
+-    GST_ERROR_OBJECT (thiz, "can not alloc for mpp structure, please check!");
+-    return FALSE;
+-  }
+-
+-  do {
+-    ret = VDEC_RequestOutputFrame (thiz->ctx, FRAME_GetBaseData(mppframe));
+-    if (ret != MPP_CODER_NO_DATA) {
+-      break;
+-    } else {
+-      if (GST_STATE (GST_ELEMENT (thiz)) == GST_STATE_PAUSED && thiz->status != DECODER_WORKING) {
+-        GST_INFO_OBJECT (thiz, "element in pause, exit VDEC_RequestOutputFrame try");
+-        ret = MPP_CODER_NULL_DATA;
+-        break;
+-      }
+-      if (count >= 2 && count < MAX_POLL_TIME) {
+-        g_usleep(500);
+-      } else if (count >= MAX_POLL_TIME) {
+-        ret = MPP_POLL_FAILED;
+-        break;
+-      }
+-    }
+-    count++;
+-  } while (thiz->req_nonblock);
+-
+-  if (ret == MPP_CODER_EOS)
+-    FRAME_SetEos (mppframe, FRAME_EOS_WITH_DATA);
+-
+-  count = 0;
+-  thiz->mppframe = mppframe;
+-
+-  if (ret == MPP_CODER_EOS) {
+-    GST_INFO_OBJECT (thiz, "VDEC_RequestOutputFrame return: MPP_CODER_EOS (%d)", ret);
+-    VDEC_ReturnOutputFrame(thiz->ctx, FRAME_GetBaseData(thiz->mppframe));
+-    FRAME_Destory(thiz->mppframe);
+-    ret = GST_FLOW_EOS;
+-  } else if (ret == MPP_POLL_FAILED) {
+-    GST_ERROR_OBJECT (thiz, "try max times: %u ms, fail return(%d)", MAX_POLL_TIME / 2, ret);
+-    GST_ELEMENT_ERROR (thiz, STREAM, DECODE, ("Could not request frame"), ("VDEC_RequestOutputFrame return %d", ret));
+-    FRAME_Destory(thiz->mppframe);
+-    ret = GST_FLOW_ERROR;
+-  } else if  (ret == MPP_CODER_NULL_DATA) {
+-    GST_WARNING_OBJECT (thiz, " VDEC_RequestOutputFrame return: MPP_CODER_NULL_DATA (%d)", ret);
+-    VDEC_ReturnOutputFrame(thiz->ctx, FRAME_GetBaseData(thiz->mppframe));
+-    FRAME_Destory(thiz->mppframe);
+-    ret = MPP_CODER_NULL_DATA;
+-  } else if (ret == MPP_RESOLUTION_CHANGED) {
+-    if (thiz->width == thiz->ctx->stVdecPara.nWidth &&
+-        thiz->height == thiz->ctx->stVdecPara.nHeight) {
+-      GST_DEBUG_OBJECT (thiz, "resolution change from (%u, %u) to (%u, %u), size is same",
+-        thiz->width, thiz->height,
+-        thiz->ctx->stVdecPara.nWidth, thiz->ctx->stVdecPara.nHeight);
+-      thiz->wait_reschange = FALSE;
+-      FRAME_Destory(thiz->mppframe);
+-      ret = MPP_CODER_NULL_DATA;
+-    } else {
+-      GST_INFO_OBJECT (thiz, "resolution change from (%u, %u) to (%u, %u), need renegotiate",
+-        thiz->width, thiz->height,
+-        thiz->ctx->stVdecPara.nWidth, thiz->ctx->stVdecPara.nHeight);
+-      ret = GST_FLOW_NOT_NEGOTIATED;
++    gint32 ret;
++    guint count = 0;
++
++    do {
++        if (thiz->flushing || thiz->exit_flag)
++            return GST_FLOW_FLUSHING;
++        memset(&thiz->mppframe, 0, sizeof(thiz->mppframe));
++        ret = VDEC_GetFrame(thiz->chn_id, &thiz->mppframe, 0);
++        if (ret != ERR_VDEC_NO_FRAME && ret != ERR_VDEC_TIMEOUT &&
++            ret != ERR_VDEC_BUSY && ret != ERR_VDEC_RESOLUTION_CHG)
++            break;
++        if (GST_STATE(GST_ELEMENT(thiz)) == GST_STATE_PAUSED && thiz->status != DECODER_WORKING)
++            return ERR_VDEC_NO_FRAME;
++        if (count >= MAX_POLL_TIME) {
++            GST_ELEMENT_ERROR(thiz, STREAM, DECODE, ("Could not request frame"),
++                ("VDEC_GetFrame timed out"));
++            return GST_FLOW_ERROR;
++        }
++        if (count++ >= 2)
++            g_usleep(500);
++    } while (thiz->req_nonblock);
++
++    if (ret == ERR_VDEC_EOS)
++        return GST_FLOW_EOS;
++    if (ret == ERR_VDEC_NO_FRAME || ret == ERR_VDEC_TIMEOUT ||
++        ret == ERR_VDEC_BUSY || ret == ERR_VDEC_RESOLUTION_CHG)
++        return ERR_VDEC_NO_FRAME;
++    if (ret != ERR_VDEC_OK) {
++        GST_ELEMENT_ERROR(thiz, STREAM, DECODE, ("Could not request frame"),
++            ("VDEC_GetFrame returned %d", ret));
++        return GST_FLOW_ERROR;
+     }
+-  } else if (ret == MPP_OK) {
+-    GST_LOG_OBJECT (thiz, " VDEC_RequestOutputFrame return: MPP_OK (%d)", ret);
+-    ret = GST_FLOW_OK;
+-  } else {
+-    GST_WARNING_OBJECT (thiz, "VDEC_RequestOutputFrame other return: (%d) ?", ret);
+-    ret = GST_FLOW_OK;
+-  }
+ 
+-  return ret;
++    thiz->width = thiz->mppframe.stVdecFrameInfo.stCommFrameInfo.u32Width;
++    thiz->height = thiz->mppframe.stVdecFrameInfo.stCommFrameInfo.u32Height;
++    return GST_FLOW_OK;
+ }
+ 
+ static void
+@@ -854,14 +892,8 @@ gst_spacemitdec_loop (GstVideoDecoder * decoder)
+ 
+   req_ret = gst_spacemitdec_request_frame (thiz);
+   if (req_ret == GST_FLOW_EOS || req_ret == GST_FLOW_NOT_NEGOTIATED || \
+-      req_ret == GST_FLOW_ERROR || req_ret == MPP_CODER_NULL_DATA) {
+-    if (req_ret == MPP_CODER_NULL_DATA) {
+-      frame = gst_video_decoder_get_oldest_frame (decoder);
+-      if (frame)
+-        gst_video_decoder_release_frame (decoder, frame);
+-      GST_DEBUG_OBJECT (thiz, "req_ret: %d", req_ret);
+-    }
+-    flow_status = (req_ret == MPP_CODER_NULL_DATA) ? GST_FLOW_OK : req_ret;
++      req_ret == GST_FLOW_ERROR || req_ret == GST_FLOW_FLUSHING || req_ret == ERR_VDEC_NO_FRAME) {
++    flow_status = (req_ret == ERR_VDEC_NO_FRAME) ? GST_FLOW_OK : req_ret;
+ 
+     goto done;
+   }
+@@ -875,6 +907,12 @@ gst_spacemitdec_loop (GstVideoDecoder * decoder)
+   //   goto done;
+   // }
+ 
++    if (!gst_spacemitdec_negotiate(thiz)) {
++        VDEC_ReleaseFrame(thiz->chn_id, thiz->mppframe.ulBufferId);
++        flow_status = GST_FLOW_NOT_NEGOTIATED;
++        goto done;
++    }
++
+   frame = gst_video_decoder_get_oldest_frame (decoder);
+   if (frame == NULL) {
+     GST_DEBUG_OBJECT (thiz, "get null frame (%d)", req_ret);
+@@ -891,7 +929,7 @@ gst_spacemitdec_loop (GstVideoDecoder * decoder)
+   } else {
+     GST_DEBUG_OBJECT (thiz, "get oldest frame %p, snd:%u, input buffer pts: %"  GST_TIME_FORMAT ", dts %" GST_TIME_FORMAT ", mppframe pts %" GST_TIME_FORMAT,
+         frame, frame->system_frame_number, GST_TIME_ARGS (GST_BUFFER_PTS (frame->input_buffer)),
+-        GST_TIME_ARGS (GST_BUFFER_DTS (frame->input_buffer)), GST_TIME_ARGS (FRAME_GetPts(thiz->mppframe)));
++        GST_TIME_ARGS (GST_BUFFER_DTS (frame->input_buffer)), GST_TIME_ARGS (thiz->mppframe.stVFrame.u64PTS));
+ 
+     // frame->pts = FRAME_GetPts(thiz->mppframe);
+     // frame->pts = GST_CLOCK_TIME_NONE;
+@@ -1001,8 +1039,8 @@ static gboolean gst_spacemitdec_negotiate (GstSpacemitDec * thiz)
+   GstVideoCodecState *outstate;
+   GstVideoInfo *info = NULL;
+ 
+-  width = thiz->ctx->stVdecPara.nWidth;
+-  height = thiz->ctx->stVdecPara.nHeight;
++  width = thiz->width;
++  height = thiz->height;
+ 
+   format = mpp_format_change_to_gst(thiz->eOutputPixelFormat);
+   if (format == GST_VIDEO_FORMAT_UNKNOWN) {
+@@ -1035,31 +1073,34 @@ static gint32 gst_spacemitdec_vdec_decode (GstSpacemitDec * thiz, GstMapInfo *ma
+   gint32 ret;
+   static guint count = 0;
+ 
++  StreamBufferInfo stream;
++  memset (&stream, 0, sizeof (stream));
++  stream.eCodecType = thiz->eCodingType;
++  stream.u32Width = thiz->width;
++  stream.u32Height = thiz->height;
++  stream.u64PTS = (pts != GST_CLOCK_TIME_NONE) ? pts / GST_USECOND : 0;
+   if (map_info == NULL) {
+-    PACKET_SetEos(thiz->mpppacket, TRUE);
+-    PACKET_SetLength(thiz->mpppacket, 0);
++    stream.bEndOfStream = MPP_TRUE;
+   } else {
+-    PACKET_SetDataPointer(thiz->mpppacket, map_info->data);
+-    PACKET_SetLength(thiz->mpppacket, map_info->size);
+-    PACKET_SetEos(thiz->mpppacket, FALSE);
+-    if (pts != GST_CLOCK_TIME_NONE)
+-      PACKET_SetPts(thiz->mpppacket, pts);
++    stream.pu8Addr = map_info->data;
++    stream.u32Size = map_info->size;
++    stream.bEndOfStream = MPP_FALSE;
+   }
+ 
+   do {
+-    ret = VDEC_Decode(thiz->ctx, PACKET_GetBaseData(thiz->mpppacket));
+-    if (ret != MPP_POLL_FAILED) {
++    ret = VDEC_SendStream (thiz->chn_id, &stream, 0);
++    if (ret != ERR_VDEC_BUSY && ret != ERR_VDEC_TIMEOUT && ret != -EAGAIN) {
+       break;
+     } else {
+-      if (thiz->exit_flag) {
+-        ret = MPP_OK;
++      if (thiz->exit_flag || thiz->flushing) {
++        ret = ERR_VDEC_OK;
+         break;
+       }
+       if (count >= 2 && count < MAX_POLL_TIME) {
+         g_usleep(500);
+       } else if (count >= MAX_POLL_TIME) {
+         GST_ERROR_OBJECT (thiz, "try max times: %u ms, fail return(%d)", MAX_POLL_TIME / 2, ret);
+-        ret = MPP_POLL_FAILED;
++        ret = ERR_VDEC_TIMEOUT;
+         break;
+       }
+     }
+@@ -1094,8 +1135,14 @@ static GstFlowReturn gst_spacemitdec_decode_one_frame (GstVideoDecoder * decoder
+     gst_buffer_unmap (frame->input_buffer, &map_info);
+ 
+     if (ret) {
+-      GST_ELEMENT_ERROR (thiz, STREAM, DECODE, ("Could not decode frame"), ("VDEC_Decode return %d", ret));
+-      return GST_FLOW_ERROR;
++      if(ret == ERR_VDEC_TIMEOUT) {
++        GST_ERROR_OBJECT (thiz, "run poll timeout!");
++        return GST_FLOW_ERROR;
++      }
++      else {
++        GST_ELEMENT_ERROR (thiz, STREAM, DECODE, ("Could not decode frame"), ("VDEC_Decode return %d", ret));
++        return GST_FLOW_ERROR;
++      }
+     } else {
+       GST_DEBUG_OBJECT (thiz, "vdec_decode ok, %d!", ret);
+       return GST_FLOW_OK;
+@@ -1135,6 +1182,15 @@ gst_spacemitdec_handle_frame (GstVideoDecoder * decoder,
+   if (!gst_spacemitdec_negotiate(thiz))
+     goto negotiated_err;
+ 
++  // need restart after totem seek (gst_spacemitdec_flush)
++  if (G_UNLIKELY (gst_pad_get_task_state ((decoder)->srcpad) != GST_TASK_STARTED) && !thiz->flushing) {
++    GST_DEBUG_OBJECT (thiz, "start dec thread");
++    thiz->exit_flag = FALSE;
++
++    gst_pad_start_task (decoder->srcpad,
++        (GstTaskFunction) gst_spacemitdec_loop, decoder, NULL);
++  }
++
+   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+   flow_status = gst_spacemitdec_decode_one_frame (decoder, frame);
+   GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+@@ -1147,15 +1203,6 @@ gst_spacemitdec_handle_frame (GstVideoDecoder * decoder,
+   if (G_LIKELY(frame))
+     gst_video_codec_frame_unref (frame);
+ 
+-  // need restart after totem seek (gst_spacemitdec_flush)
+-  if (G_UNLIKELY (!gst_pad_get_task_state ((decoder)->srcpad) == GST_TASK_STARTED) && !thiz->flushing) {
+-    GST_DEBUG_OBJECT (thiz, "start dec thread");
+-    thiz->exit_flag = FALSE;
+-
+-    gst_pad_start_task (decoder->srcpad,
+-        (GstTaskFunction) gst_spacemitdec_loop, decoder, NULL);
+-  }
+-
+   //before 3th frame, can block for finsh_frame return
+   // if (frame->system_frame_number < 1) {
+   //   GST_DEBUG_OBJECT (thiz, "wait finish frame, snd %d", frame->system_frame_number);
+@@ -1222,7 +1269,7 @@ gst_spacemitdec_parse (GstVideoDecoder * bdec, GstVideoCodecFrame * frame,
+   gint offset = 0, noffset;
+   GstSpacemitDec *thiz = GST_SPACEMITDEC (bdec);
+ 
+-  if (thiz->eCodingType != CODING_MJPEG) {
++  if (thiz->eCodingType != MPP_STREAM_CODEC_MJPEG) {
+     GST_ERROR_OBJECT (thiz, "only support mjpeg for parse, eCodingType:%d", thiz->eCodingType);
+     return GST_FLOW_ERROR;
+   }
+diff --git a/ext/spacemit/spacemitcodec/gstspacemitdec.h b/ext/spacemit/spacemitcodec/gstspacemitdec.h
+index 510b9b5..9d1030f 100644
+--- a/ext/spacemit/spacemitcodec/gstspacemitdec.h
++++ b/ext/spacemit/spacemitcodec/gstspacemitdec.h
+@@ -24,7 +24,7 @@
+ #include <gst/video/gstvideodecoder.h>
+ #include "gstspacemitallocator.h"
+ 
+-#include <vdec.h>
++#include "vdec/vdec_api.h"
+ 
+ G_BEGIN_DECLS
+ 
+@@ -35,6 +35,7 @@ G_BEGIN_DECLS
+ #define GST_IS_SPACEMITDEC_CLASS(obj) (G_TYPE_CHECK_CLASS_TYPE((klass),GST_TYPE_SPACEMITDEC))
+ 
+ typedef struct _GstSpacemitDec GstSpacemitDec;
++typedef struct _SpacemitDecChannel SpacemitDecChannel;
+ typedef struct _GstSpacemitDecClass GstSpacemitDecClass;
+ 
+ typedef enum
+@@ -55,10 +56,12 @@ struct _GstSpacemitDec
+ {
+   GstVideoDecoder base_spacemitdec;
+   GstAllocator *allocator;
+-  MppVdecCtx *ctx;
+-  MppVdecPara *para;
+-  MppPacket *mpppacket;
+-  MppFrame *mppframe;
++  VdecChnAttr attr;
++  VideoFrameInfo mppframe;
++  SpacemitDecChannel *channel;
++  gboolean channel_created;
++  gboolean channel_enabled;
++  gint chn_id;
+ 
+   guint width;
+   guint height;
+diff --git a/ext/spacemit/spacemitcodec/gstspacemitenc.c b/ext/spacemit/spacemitcodec/gstspacemitenc.c
+index 6173677..c45c4ab 100644
+--- a/ext/spacemit/spacemitcodec/gstspacemitenc.c
++++ b/ext/spacemit/spacemitcodec/gstspacemitenc.c
+@@ -11,8 +11,9 @@
+ #include <gst/video/gstvideoencoder.h>
+ #include <string.h>
+ #define SPM_PENDING_MAX 11       /* Max number of MPP pending frame */
+-#define PACKET_SIZE (2 * 1024 * 1024)
+-#define MPP_ENCODER_FRAME_MAX 12
++/* The AL input queue reports this legacy status when no slot is free. */
++#define SPACEMIT_MPP_NO_DATA (-206)
++static GMutex venc_channel_lock;
+ 
+ #define GST_FLOW_DROP_FRAME   GST_FLOW_CUSTOM_ERROR
+ 
+@@ -34,6 +35,12 @@ static GstFlowReturn gst_spacemitenc_handle_frame (GstVideoEncoder * encoder,
+ static GstFlowReturn gst_spacemitenc_finish (GstVideoEncoder * encoder);
+ static gboolean gst_spacemitenc_propose_allocation (GstVideoEncoder * encoder,
+     GstQuery * query);
++static GstStateChangeReturn gst_spacemitenc_change_state (GstElement *element,
++    GstStateChange transition);
++static gboolean gst_spacemitenc_sink_event (GstVideoEncoder *encoder,
++    GstEvent *event);
++static gboolean gst_spacemitenc_flush (GstVideoEncoder *encoder);
++
+ 
+ #define DEFAULT_BITRATE            (128000)
+ #define DEFAULT_GOP_SIZE           (90)
+@@ -165,6 +172,7 @@ static void
+ gst_spacemitenc_class_init (GstSpacemitEncClass * klass)
+ {
+   GObjectClass *gobject_class = G_OBJECT_CLASS (klass);
++  GstElementClass *element_class = GST_ELEMENT_CLASS (klass);
+   GstVideoEncoderClass *video_encoder_class = GST_VIDEO_ENCODER_CLASS (klass);
+ 
+   GST_DEBUG_CATEGORY_INIT (GST_CAT_DEFAULT, "spacemitenc", 0,
+@@ -190,17 +198,20 @@ gst_spacemitenc_class_init (GstSpacemitEncClass * klass)
+   video_encoder_class->propose_allocation =
+       GST_DEBUG_FUNCPTR (gst_spacemitenc_propose_allocation);
+   video_encoder_class->finish = GST_DEBUG_FUNCPTR (gst_spacemitenc_finish);
++  video_encoder_class->flush = GST_DEBUG_FUNCPTR (gst_spacemitenc_flush);
++  video_encoder_class->sink_event = GST_DEBUG_FUNCPTR (gst_spacemitenc_sink_event);
++  element_class->change_state = GST_DEBUG_FUNCPTR (gst_spacemitenc_change_state);
+ 
+   /* define properties */
+   g_object_class_install_property (gobject_class, PROP_CODING_TYPE,
+       g_param_spec_uint ("coding-type", "coding type",
+           "Format to encode",
+-          CODING_H264, CODING_FWHT, CODING_H264,
++          MPP_STREAM_CODEC_H264, MPP_STREAM_CODEC_FWHT, MPP_STREAM_CODEC_H264,
+           (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+   g_object_class_install_property (gobject_class, PROP_CODE_TYPE,
+       g_param_spec_uint ("code-type", "code type",
+           "Codec selection to work",
+-          CODEC_OPENH264, CODEC_V4L2, CODEC_SFOMX,
++          1, 9, 9, /* Legacy OPENH264(1)/V4L2(2)/SFOMX(6)/V4L2_LINLONV5V7(9) values. */
+           (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+   g_object_class_install_property (gobject_class, PROP_CODING_WIDTH,
+       g_param_spec_uint ("coding-width", "coding width",
+@@ -215,7 +226,7 @@ gst_spacemitenc_class_init (GstSpacemitEncClass * klass)
+   g_object_class_install_property (gobject_class, PROP_CODE_YUV_FORMAT,
+       g_param_spec_uint ("code-yuv-format", "code yuv format",
+           "ENcode the yuv format",
+-          PIXEL_FORMAT_UNKNOWN, PIXEL_FORMAT_MAX - 1, PIXEL_FORMAT_I420,
++          MPP_PIXEL_FORMAT_UNKNOWN, MPP_PIXEL_FORMAT_MAX - 1, MPP_PIXEL_FORMAT_I420,
+           (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+   g_object_class_install_property (gobject_class, PROP_PRESET,
+       g_param_spec_enum ("preset", "Encoding Preset",
+@@ -231,9 +242,9 @@ gst_spacemitenc_init (GstSpacemitEnc * thiz)
+ {
+   thiz->width = 1280;
+   thiz->height = 720;
+-  thiz->eCodecType = CODEC_V4L2_LINLONV5V7;
+-  thiz->eCodingType = CODING_H264;
+-  thiz->PixelFormat = PIXEL_FORMAT_I420;
++  thiz->eCodecType = 9; /* Legacy CODEC_V4L2_LINLONV5V7 value. */
++  thiz->eCodingType = MPP_STREAM_CODEC_H264;
++  thiz->PixelFormat = MPP_PIXEL_FORMAT_I420;
+   thiz->gop_size = DEFAULT_GOP_SIZE;
+   thiz->multi_thread = DEFAULT_MULTI_THREAD;
+   thiz->max_slice_size = DEFAULT_MAX_SLICE_SIZE;
+@@ -255,16 +266,15 @@ gst_spacemitenc_init (GstSpacemitEnc * thiz)
+   thiz->bitrate_changed = FALSE;
+   thiz->max_bitrate_changed = FALSE;
+ 
+-  thiz->ctx = NULL;
+-  thiz->para = NULL;
+-  thiz->mppframe = NULL;
+-  thiz->mpppacket = NULL;
+-  thiz->mpppacket_pner = NULL;
++  g_mutex_init (&thiz->channel_mutex);
++  thiz->flushing = FALSE;
++  thiz->chn_id = -1;
++  thiz->runtime_initialized = FALSE;
++  thiz->channel_created = FALSE;
++  thiz->channel_enabled = FALSE;
++  memset (&thiz->mpppacket, 0, sizeof (thiz->mpppacket));
++  memset (&thiz->mpppacket_pner, 0, sizeof (thiz->mpppacket_pner));
+ 
+-  g_queue_init (&thiz->id_queue);
+-  for (guint i = 0; i < MPP_ENCODER_FRAME_MAX; i++) {
+-    g_queue_push_head (&thiz->id_queue, GINT_TO_POINTER(i+1));
+-  }
+ }
+ 
+ void
+@@ -438,7 +448,6 @@ gst_spacemitenc_finalize (GObject * object)
+ 
+   GST_DEBUG_OBJECT (thiz, "finalize");
+ 
+-  g_queue_clear(&thiz->id_queue);
+ 
+   /* clean up object here */
+   if (thiz->input_state)
+@@ -446,48 +455,131 @@ gst_spacemitenc_finalize (GObject * object)
+ 
+   thiz->input_state = NULL;
+ 
++  g_mutex_clear (&thiz->channel_mutex);
+   G_OBJECT_CLASS (gst_spacemitenc_parent_class)->finalize (object);
+ }
+ // FILE *fbbb;
+ 
+-static gboolean
+-gst_spacemitenc_start (GstVideoEncoder * encoder)
++static gint
++gst_spacemitenc_release_packet_unlocked (GstSpacemitEnc *thiz)
+ {
+-  gint ret = 0;
+-  GstSpacemitEnc *thiz = GST_SPACEMITENC (encoder);
++  gint ret = ERR_VENC_OK;
++
++  if (thiz->mpppacket.ulVbHandle)
++    ret = VENC_ReleaseStream (thiz->chn_id, &thiz->mpppacket);
++  if (thiz->mpppacket_pner.ulVbHandle)
++    ret |= VENC_ReleaseStream (thiz->chn_id, &thiz->mpppacket_pner);
++  memset (&thiz->mpppacket, 0, sizeof (thiz->mpppacket));
++  memset (&thiz->mpppacket_pner, 0, sizeof (thiz->mpppacket_pner));
++  return ret;
++}
+ 
+-  GST_DEBUG_OBJECT (thiz, "start");
++static gint
++gst_spacemitenc_release_packet (GstSpacemitEnc *thiz)
++{
++  gint ret;
+ 
+-	thiz->ctx = VENC_CreateChannel();
+-  if (!thiz->ctx)
+-    goto alloc_err;
++  g_mutex_lock (&thiz->channel_mutex);
++  ret = gst_spacemitenc_release_packet_unlocked (thiz);
++  g_mutex_unlock (&thiz->channel_mutex);
++  return ret;
++}
+ 
+-  thiz->mpppacket = PACKET_Create ();
+-  if (!thiz->mpppacket)
+-    goto alloc_err;
+-  PACKET_Alloc(thiz->mpppacket, PACKET_SIZE);
++static void
++gst_spacemitenc_close_channel_unlocked (GstSpacemitEnc *thiz)
++{
++  gst_spacemitenc_release_packet_unlocked (thiz);
++  if (thiz->channel_enabled) {
++    VENC_DisableChn (thiz->chn_id);
++    thiz->channel_enabled = FALSE;
++  }
++  if (thiz->channel_created) {
++    VENC_DestroyChn (thiz->chn_id);
++    thiz->channel_created = FALSE;
++  }
++  thiz->chn_id = -1;
++}
+ 
+-  thiz->mppframe = FRAME_Create ();
+-  if (!thiz->mppframe)
+-    goto alloc_err;
++static void
++gst_spacemitenc_close_channel (GstSpacemitEnc *thiz)
++{
++  g_mutex_lock (&thiz->channel_mutex);
++  gst_spacemitenc_close_channel_unlocked (thiz);
++  g_mutex_unlock (&thiz->channel_mutex);
++}
+ 
+-  g_mutex_init (&thiz->event_mutex);
+-  g_cond_init (&thiz->event_cond);
++static void
++gst_spacemitenc_cancel_input (GstSpacemitEnc *thiz)
++{
++  g_atomic_int_set (&thiz->flushing, TRUE);
++  /* Cancel a borrowed input before GStreamer waits for the sink streaming task. */
++  g_mutex_lock (&thiz->channel_mutex);
++  if (thiz->channel_enabled && VENC_DisableChn (thiz->chn_id) == ERR_VENC_OK)
++    thiz->channel_enabled = FALSE;
++  g_mutex_unlock (&thiz->channel_mutex);
++}
++
++static GstStateChangeReturn
++gst_spacemitenc_change_state (GstElement *element, GstStateChange transition)
++{
++  if (transition == GST_STATE_CHANGE_PAUSED_TO_READY)
++    gst_spacemitenc_cancel_input (GST_SPACEMITENC (element));
++  return GST_ELEMENT_CLASS (gst_spacemitenc_parent_class)->change_state (element,
++      transition);
++}
+ 
+-  thiz->bufs_hash = g_hash_table_new (g_direct_hash, g_direct_equal);
+-  g_atomic_int_set(&thiz->pending_frames, 0);
+-  // thiz->pending_frames = 0;
++static gboolean
++gst_spacemitenc_sink_event (GstVideoEncoder *encoder, GstEvent *event)
++{
++  if (GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_START)
++    gst_spacemitenc_cancel_input (GST_SPACEMITENC (encoder));
++  return GST_VIDEO_ENCODER_CLASS (gst_spacemitenc_parent_class)->sink_event (
++      encoder, event);
++}
++
++static gboolean
++gst_spacemitenc_start (GstVideoEncoder * encoder)
++{
++  GstSpacemitEnc *thiz = GST_SPACEMITENC (encoder);
++  gint ret;
++
++  GST_DEBUG_OBJECT (thiz, "start");
++
++  g_atomic_int_set (&thiz->flushing, FALSE);
+   thiz->downstream_flow_ret = GST_FLOW_OK;
+   thiz->frame_count = 0;
+   thiz->at_eos = FALSE;
++  thiz->eos_sent = FALSE;
++  g_atomic_int_set (&thiz->pending_frames, 0);
++  memset (&thiz->mpppacket, 0, sizeof (thiz->mpppacket));
++  memset (&thiz->mpppacket_pner, 0, sizeof (thiz->mpppacket_pner));
++  g_mutex_lock (&venc_channel_lock);
++  ret = SYS_Init ();
++  if (ret)
++    goto fail_sys;
++  ret = VB_Init ();
++  if (ret)
++    goto fail_vb;
++  ret = VENC_Init ();
++  if (ret)
++    goto fail_venc;
++  thiz->runtime_initialized = TRUE;
++  g_mutex_unlock (&venc_channel_lock);
++  g_mutex_init (&thiz->event_mutex);
++  g_cond_init (&thiz->event_cond);
+   // fbbb = fopen("/home/bianbu/out.yuv", "ab+");
+   // fbbb = fopen("/home/bianbu/out.yuv", "wb");
+ 
+   GST_DEBUG_OBJECT (thiz, "finish start");
+   return TRUE;
+ 
+-alloc_err:
+-  GST_ERROR_OBJECT (thiz, "alloc mpp structure error, please check !");
++fail_venc:
++  VB_Exit ();
++fail_vb:
++  SYS_Exit ();
++fail_sys:
++  g_mutex_unlock (&venc_channel_lock);
++  GST_ERROR_OBJECT (thiz, "MPP runtime initialization failed: %d", ret);
+   return FALSE;
+ }
+ 
+@@ -499,18 +591,22 @@ gst_spacemitenc_stop (GstVideoEncoder * encoder)
+   GST_DEBUG_OBJECT (thiz, "stop");
+   // fclose(fbbb);
+ 
+-  FRAME_Destory(thiz->mppframe);
+-  PACKET_Destory(thiz->mpppacket);
+-  VENC_DestoryChannel(thiz->ctx);
+-  thiz->ctx = NULL;
++  g_atomic_int_set (&thiz->flushing, TRUE);
++  thiz->downstream_flow_ret = GST_FLOW_FLUSHING;
++  gst_pad_stop_task (encoder->srcpad);
++  gst_spacemitenc_close_channel (thiz);
+   if (thiz->input_state) {
+     gst_video_codec_state_unref (thiz->input_state);
+   }
+   thiz->input_state = NULL;
+-  if (!(gst_pad_get_task_state (encoder->srcpad) == GST_TASK_STARTED))
+-    return TRUE;
+-
+-  gst_pad_stop_task (encoder->srcpad);
++  if (thiz->runtime_initialized) {
++    g_mutex_lock (&venc_channel_lock);
++    VENC_Exit ();
++    VB_Exit ();
++    SYS_Exit ();
++    thiz->runtime_initialized = FALSE;
++    g_mutex_unlock (&venc_channel_lock);
++  }
+   g_cond_clear (&thiz->event_cond);
+   g_mutex_clear (&thiz->event_mutex);
+   GST_DEBUG_OBJECT (thiz, "finish stop");
+@@ -518,90 +614,15 @@ gst_spacemitenc_stop (GstVideoEncoder * encoder)
+   return TRUE;
+ }
+ 
+-//建立input buffer与mppframe id间的hash关系
+-void setup_input_buffer_and_mppframe_hash (GstSpacemitEnc * thiz, gint mppframe_id, GstBuffer *input_buffer)
+-{
+-  gst_buffer_ref (input_buffer);
+-  g_hash_table_insert (thiz->bufs_hash, GINT_TO_POINTER(mppframe_id), input_buffer);
+-
+-  GST_DEBUG_OBJECT (thiz, "hash had:%u bufs now(after add). buf %p ref:%d",
+-    g_hash_table_size(thiz->bufs_hash), input_buffer, GST_MINI_OBJECT_REFCOUNT_VALUE(input_buffer));
+-}
+-
+-//从al_enc_return_input_frame接口或者当前可以release的buffer
+-gint try_to_release_upstream_buffer (GstSpacemitEnc * thiz, gint *mppframe_id)
+-{
+-  gint id;
+-  GstBuffer *buffer;
+-  gint ret = TRUE;
+-
+-  do {
+-    id = VENC_ReturnInputFrame (thiz->ctx, NULL);
+-    if (id >= 0) {
+-      buffer = (GstBuffer *) g_hash_table_lookup (thiz->bufs_hash, GINT_TO_POINTER(id));
+-      if (buffer) {
+-        GST_DEBUG_OBJECT (thiz, "release buf %p, buf ref:%d. hash had:%u bufs now, before remove. id:%d",
+-          buffer, GST_MINI_OBJECT_REFCOUNT_VALUE(buffer), g_hash_table_size(thiz->bufs_hash), id);
+-        g_hash_table_remove(thiz->bufs_hash, GINT_TO_POINTER(id));
+-        gst_buffer_unref (buffer);
+-        break;
+-      } else {
+-        ret = FALSE;
+-        GST_ERROR_OBJECT (thiz, "fail to release upstream buf, id:%d", id);
+-      }
+-    } else {
+-      ret = FALSE;
+-    }
+-  } while (id != -1);
+-
+-  if (ret == TRUE) {
+-    *mppframe_id = id;
+-  }
+-
+-  return ret;
+-}
+-
+-static void
+-release_all_buffer (gpointer key, gpointer value, gpointer user_data)
+-{
+-  GstBuffer *buffer = (GstBuffer *)value;
+-  GstSpacemitEnc *thiz = (GstSpacemitEnc *)user_data;
+-
+-  GST_DEBUG_OBJECT (thiz, "release buffer %p, before release ref: %d", buffer, GST_MINI_OBJECT_REFCOUNT_VALUE(buffer));
+-  gst_buffer_unref (buffer);
+-}
+-
+-static void drain_all_upstream_buffer (GstSpacemitEnc * thiz)
+-{
+-  gint sum;
+-  gint try_count = 0;
+-  gint mppframe_id;
+-
+-  //eos发生，查询hash是否还剩映射，清零方能退出
+-  do {
+-    try_to_release_upstream_buffer(thiz, &mppframe_id);
+-    sum = g_hash_table_size(thiz->bufs_hash);
+-    GST_DEBUG_OBJECT (thiz, "hash had:%u bufs now, in drain", sum);
+-
+-    g_usleep(1000);
+-  } while (++try_count < 10 && sum);
+-
+-  GST_DEBUG_OBJECT (thiz, "hash had:%u bufs now, after drain. try times: %d",
+-    g_hash_table_size(thiz->bufs_hash), try_count);
+-
+-  g_hash_table_foreach (thiz->bufs_hash, release_all_buffer, thiz);
+-  g_hash_table_remove_all (thiz->bufs_hash);
+-}
+-
+ void copy_mpppacket_to_gstbuffer(GstSpacemitEnc *thiz, GstBuffer *output_buffer, gint msize, gint mpsize)
+ {
+   GstMapInfo map;
+ 
+   gst_buffer_map (output_buffer, &map, GST_MAP_WRITE);
+ 
+-  memcpy (map.data, PACKET_GetDataPointer(thiz->mpppacket), msize);
+-  if (thiz->eCodingType == CODING_VP8 || thiz->eCodingType == CODING_VP9)
+-    memcpy (map.data + msize, PACKET_GetDataPointer(thiz->mpppacket_pner), mpsize);
++  memcpy (map.data, thiz->mpppacket.pu8Addr, msize);
++  if (thiz->eCodingType == MPP_STREAM_CODEC_VP8 || thiz->eCodingType == MPP_STREAM_CODEC_VP9)
++    memcpy (map.data + msize, thiz->mpppacket_pner.pu8Addr, mpsize);
+ 
+   gst_buffer_unmap (output_buffer, &map);
+  }
+@@ -610,32 +631,38 @@ static gint32 gst_spacemitenc_request_packet (GstSpacemitEnc *thiz, gint *msize,
+ {
+   gint32 ret;
+   guint count = 0;
+-  MppPacket *mpppacket;
+-  gint mppframe_id = -1;
+-  gint32 release_ret;
++  StreamBufferInfo *mpppacket;
+ 
+-  mpppacket = thiz->mpppacket;
++  *msize = *mpsize = 0;
++  mpppacket = &thiz->mpppacket;
+   do {
+-    ret = VENC_GetOutputStreamBuffer (thiz->ctx, PACKET_GetBaseData(mpppacket));
+-    if (ret != MPP_CODER_NO_DATA) {
++    g_mutex_lock (&thiz->channel_mutex);
++    if (g_atomic_int_get (&thiz->flushing) || !thiz->channel_enabled) {
++      g_mutex_unlock (&thiz->channel_mutex);
++      ret = GST_FLOW_FLUSHING;
++      goto out;
++    }
++    ret = VENC_GetStream (thiz->chn_id, mpppacket, 0);
++    g_mutex_unlock (&thiz->channel_mutex);
++    if (ret != ERR_VENC_NO_STREAM && ret != ERR_VENC_TIMEOUT) {
+       break;
+     } else {
+       if (count >= 2 && count < 800) {
+         g_usleep(500);
+       } else if (count >= 800 && count < MAX_POLL_TIME) {
+         g_usleep(500);
+-        if (g_atomic_int_get(&thiz->pending_frames) <= 0) {
++        if (g_atomic_int_get(&thiz->pending_frames) <= 0 && !thiz->eos_sent) {
+           GST_WARNING_OBJECT (thiz, "maybe no enc task to do, exit");
+-          ret = MPP_POLL_FAILED;
++          ret = ERR_VENC_TIMEOUT;
+           goto out;
+         }
+       } else if (count >= MAX_POLL_TIME) {
+         GST_ERROR_OBJECT (thiz, "try max times: %u ms, fail return(%d)", MAX_POLL_TIME / 2, ret);
+-        ret = MPP_POLL_FAILED;
++        ret = ERR_VENC_TIMEOUT;
+         goto out;
+       }
+-      if (thiz->downstream_flow_ret == GST_FLOW_FLUSHING) {
+-        ret = MPP_POLL_FAILED;
++      if (g_atomic_int_get (&thiz->flushing)) {
++        ret = GST_FLOW_FLUSHING;
+         GST_WARNING_OBJECT (thiz, "GST_FLOW_FLUSHING, exit.");
+         goto out;
+       }
+@@ -643,30 +670,35 @@ static gint32 gst_spacemitenc_request_packet (GstSpacemitEnc *thiz, gint *msize,
+     count++;
+   } while (1);
+ 
+-  if (ret == MPP_CODER_EOS) {
+-    *mpsize = 0;
++  if (ret != ERR_VENC_OK)
+     goto out;
+-  }
+ 
+-  *msize = PACKET_GetLength(mpppacket);
++  *msize = mpppacket->u32Size;
+ 
+-  if (thiz->eCodingType == CODING_VP8 || thiz->eCodingType == CODING_VP9) {
+-    mpppacket = thiz->mpppacket_pner;
++  if (thiz->eCodingType == MPP_STREAM_CODEC_VP8 || thiz->eCodingType == MPP_STREAM_CODEC_VP9) {
++    mpppacket = &thiz->mpppacket_pner;
+     count = 0;
+     do {
+-      ret = VENC_GetOutputStreamBuffer (thiz->ctx, PACKET_GetBaseData(mpppacket));
+-      if (ret != MPP_CODER_NO_DATA) {
++      g_mutex_lock (&thiz->channel_mutex);
++      if (g_atomic_int_get (&thiz->flushing) || !thiz->channel_enabled) {
++        g_mutex_unlock (&thiz->channel_mutex);
++        ret = GST_FLOW_FLUSHING;
++        goto out;
++      }
++      ret = VENC_GetStream (thiz->chn_id, mpppacket, 0);
++      g_mutex_unlock (&thiz->channel_mutex);
++      if (ret != ERR_VENC_NO_STREAM && ret != ERR_VENC_TIMEOUT) {
+         break;
+       } else {
+         if (count >= 2 && count < MAX_POLL_TIME) {
+           g_usleep(500);
+         } else if (count >= MAX_POLL_TIME) {
+           GST_ERROR_OBJECT (thiz, "try max times: %u ms, parner fail return(%d)", MAX_POLL_TIME / 2, ret);
+-          ret = MPP_POLL_FAILED;
++          ret = ERR_VENC_TIMEOUT;
+           goto out;
+         }
+-        if (thiz->downstream_flow_ret == GST_FLOW_FLUSHING) {
+-          ret = MPP_POLL_FAILED;
++        if (g_atomic_int_get (&thiz->flushing)) {
++          ret = GST_FLOW_FLUSHING;
+           GST_WARNING_OBJECT (thiz, "GST_FLOW_FLUSHING, exit.");
+           goto out;
+         }
+@@ -674,29 +706,23 @@ static gint32 gst_spacemitenc_request_packet (GstSpacemitEnc *thiz, gint *msize,
+       count++;
+     } while (1);
+ 
+-    *mpsize = PACKET_GetLength(mpppacket);
++    if (ret != ERR_VENC_OK)
++      goto out;
++    *mpsize = mpppacket->u32Size;
+   } else {
+     *mpsize = 0;
+   }
+ 
+-  release_ret = try_to_release_upstream_buffer(thiz, &mppframe_id);
+-  if (release_ret == FALSE || mppframe_id < 0) {
+-    GST_ERROR_OBJECT (thiz, "release buffer failed");
+-  } else {
+-    GST_OBJECT_LOCK (thiz);
+-    g_queue_push_head(&thiz->id_queue, GINT_TO_POINTER(mppframe_id+1));
+-    GST_OBJECT_UNLOCK (thiz);
+-  }
+ 
+ out:
+-  if (ret == MPP_CODER_EOS) {
+-    GST_INFO_OBJECT (thiz, "VENC_GetOutputStreamBuffer return: MPP_CODER_EOS (%d)", ret);
++  if (ret == ERR_VENC_EOS) {
++    GST_INFO_OBJECT (thiz, "VENC_GetStream return: ERR_VENC_EOS (%d)", ret);
+     ret = GST_FLOW_EOS;
+-  } else if (ret == MPP_POLL_FAILED) {
++  } else if (ret == GST_FLOW_FLUSHING) {
++    return GST_FLOW_FLUSHING;
++  } else if (ret != ERR_VENC_OK) {
++    GST_ERROR_OBJECT (thiz, "VENC_GetStream failed: (%d)", ret);
+     ret = GST_FLOW_ERROR;
+-  } else if (ret != MPP_OK) {
+-    GST_WARNING_OBJECT (thiz, "VENC_GetOutputStreamBuffer other return: (%d) ?", ret);
+-    ret = GST_FLOW_OK;
+   }
+ 
+   return ret;
+@@ -714,12 +740,12 @@ gst_spacemitenc_loop (GstVideoEncoder * encoder)
+   static gint lenght = 0;
+ 
+   ret = gst_spacemitenc_request_packet(thiz, &msize, &mpsize);
+-  if (ret == GST_FLOW_EOS || ret == GST_FLOW_ERROR) {
++  if (ret != GST_FLOW_OK) {
+     flow_status = ret;
+     goto done;
+   }
+ 
+-  GST_LOG_OBJECT (thiz, "VENC_GetOutputStreamBuffer return: %d, size:(%d, %d)", ret, msize, mpsize);
++  GST_LOG_OBJECT (thiz, "VENC_GetStream return: %d, size:(%d, %d)", ret, msize, mpsize);
+ 
+   frame = gst_video_encoder_get_oldest_frame (encoder);
+   if (!frame) {
+@@ -727,40 +753,59 @@ gst_spacemitenc_loop (GstVideoEncoder * encoder)
+ 
+     GstBuffer *buffer;
+     buffer = gst_video_encoder_allocate_output_buffer (encoder, msize + mpsize);
++    if (!buffer) {
++      flow_status = GST_FLOW_ERROR;
++      goto done;
++    }
+     copy_mpppacket_to_gstbuffer (thiz, buffer, msize, mpsize);
++    if (gst_spacemitenc_release_packet (thiz) != ERR_VENC_OK) {
++      gst_buffer_unref (buffer);
++      flow_status = GST_FLOW_ERROR;
++      goto done;
++    }
+     flow_status = gst_pad_push (GST_VIDEO_ENCODER_SRC_PAD (thiz), buffer);
+   } else {
+     GST_VIDEO_CODEC_FRAME_UNSET_SYNC_POINT (frame);
+ 
+     frame->output_buffer = gst_video_encoder_allocate_output_buffer (encoder, msize + mpsize);
++    if (!frame->output_buffer) {
++      flow_status = GST_FLOW_ERROR;
++      goto done;
++    }
+     copy_mpppacket_to_gstbuffer (thiz, frame->output_buffer, msize, mpsize);
+ 
+     lenght += msize + mpsize;
+     GST_DEBUG_OBJECT (thiz, "loop finish frame %p, ref_count:%d, buf(%p, %p) ref:(%d, %d) (F: %d), pts:%ld",
+       frame, frame->ref_count, frame->input_buffer, frame->output_buffer, GST_MINI_OBJECT_REFCOUNT_VALUE(frame->input_buffer),
+-      GST_MINI_OBJECT_REFCOUNT_VALUE(frame->output_buffer), g_atomic_int_get(&thiz->pending_frames), PACKET_GetPts(thiz->mpppacket));
++      GST_MINI_OBJECT_REFCOUNT_VALUE(frame->output_buffer), g_atomic_int_get(&thiz->pending_frames), thiz->mpppacket.u64PTS);
+ 
++    if (gst_spacemitenc_release_packet (thiz) != ERR_VENC_OK) {
++      flow_status = GST_FLOW_ERROR;
++      goto done;
++    }
+     flow_status = gst_video_encoder_finish_frame (encoder, frame);
++    frame = NULL;
+   }
+-  g_atomic_int_dec_and_test(&thiz->pending_frames);
++  if (g_atomic_int_get (&thiz->pending_frames) > 0)
++    g_atomic_int_dec_and_test(&thiz->pending_frames);
+   // thiz->pending_frames--;
+ 
+ done:
++  gst_spacemitenc_release_packet (thiz);
++  if (frame)
++    gst_video_codec_frame_unref (frame);
+   thiz->downstream_flow_ret = flow_status;
+   if (thiz->downstream_flow_ret == GST_FLOW_EOS) {  //EOS flow
+-    drain_all_upstream_buffer(thiz);
+     gst_pad_pause_task (GST_VIDEO_ENCODER_SRC_PAD (thiz));
+     GST_DEBUG_OBJECT (thiz, "Get eos, Finish work and pause task!");
+   } else if (thiz->downstream_flow_ret == GST_FLOW_ERROR) {
+     //pass
+-    drain_all_upstream_buffer(thiz);
+     gst_pad_pause_task (GST_VIDEO_ENCODER_SRC_PAD (thiz));
+     GST_ERROR_OBJECT (thiz, "GST_FLOW_ERROR, Finish work and pause task! (%d)", g_atomic_int_get(&thiz->pending_frames));
+   } else if (thiz->downstream_flow_ret != GST_FLOW_OK) {  //other flow
+     GST_WARNING_OBJECT (thiz, "unsupport handle flow status: %d", thiz->downstream_flow_ret);
+   }
+ 
+-  // try_to_release_upstream_buffer(thiz);
+   return;
+ }
+ 
+@@ -776,12 +821,12 @@ gst_spacemitenc_handle_packet (GstVideoEncoder * encoder)
+   static gint lenght = 0;
+ 
+   ret = gst_spacemitenc_request_packet(thiz, &msize, &mpsize);
+-  if (ret == GST_FLOW_EOS || ret == GST_FLOW_ERROR) {
++  if (ret != GST_FLOW_OK) {
+     flow_status = ret;
+     goto done;
+   }
+ 
+-  GST_LOG_OBJECT (thiz, "VENC_GetOutputStreamBuffer return: %d, size:(%d, %d)", ret, msize, mpsize);
++  GST_LOG_OBJECT (thiz, "VENC_GetStream return: %d, size:(%d, %d)", ret, msize, mpsize);
+ 
+   frame = gst_video_encoder_get_oldest_frame (encoder);
+   if (!frame) {
+@@ -789,38 +834,57 @@ gst_spacemitenc_handle_packet (GstVideoEncoder * encoder)
+ 
+     GstBuffer *buffer;
+     buffer = gst_video_encoder_allocate_output_buffer (encoder, msize + mpsize);
++    if (!buffer) {
++      flow_status = GST_FLOW_ERROR;
++      goto done;
++    }
+     copy_mpppacket_to_gstbuffer (thiz, buffer, msize, mpsize);
++    if (gst_spacemitenc_release_packet (thiz) != ERR_VENC_OK) {
++      gst_buffer_unref (buffer);
++      flow_status = GST_FLOW_ERROR;
++      goto done;
++    }
+     flow_status = gst_pad_push (GST_VIDEO_ENCODER_SRC_PAD (thiz), buffer);
+   } else {
+     GST_VIDEO_CODEC_FRAME_UNSET_SYNC_POINT (frame);
+ 
+     frame->output_buffer = gst_video_encoder_allocate_output_buffer (encoder, msize + mpsize);
++    if (!frame->output_buffer) {
++      flow_status = GST_FLOW_ERROR;
++      goto done;
++    }
+     copy_mpppacket_to_gstbuffer (thiz, frame->output_buffer, msize, mpsize);
+ 
+     lenght += msize + mpsize;
+     GST_DEBUG_OBJECT (thiz, "loop finish frame %p, ref_count:%d, buf(%p, %p) ref:(%d, %d) (F: %d), pts:%ld",
+       frame, frame->ref_count, frame->input_buffer, frame->output_buffer, GST_MINI_OBJECT_REFCOUNT_VALUE(frame->input_buffer),
+-      GST_MINI_OBJECT_REFCOUNT_VALUE(frame->output_buffer), g_atomic_int_get(&thiz->pending_frames), PACKET_GetPts(thiz->mpppacket));
++      GST_MINI_OBJECT_REFCOUNT_VALUE(frame->output_buffer), g_atomic_int_get(&thiz->pending_frames), thiz->mpppacket.u64PTS);
+ 
++    if (gst_spacemitenc_release_packet (thiz) != ERR_VENC_OK) {
++      flow_status = GST_FLOW_ERROR;
++      goto done;
++    }
+     flow_status = gst_video_encoder_finish_frame (encoder, frame);
++    frame = NULL;
+   }
+-  g_atomic_int_dec_and_test(&thiz->pending_frames);
++  if (g_atomic_int_get (&thiz->pending_frames) > 0)
++    g_atomic_int_dec_and_test(&thiz->pending_frames);
+   // thiz->pending_frames--;
+ 
+ done:
++  gst_spacemitenc_release_packet (thiz);
++  if (frame)
++    gst_video_codec_frame_unref (frame);
+   thiz->downstream_flow_ret = flow_status;
+   if (thiz->downstream_flow_ret == GST_FLOW_EOS) {  //EOS flow
+-    drain_all_upstream_buffer(thiz);
+     GST_DEBUG_OBJECT (thiz, "Get eos, Finish work and pause task!");
+   } else if (thiz->downstream_flow_ret == GST_FLOW_ERROR) {
+     //pass
+-    drain_all_upstream_buffer(thiz);
+     GST_ERROR_OBJECT (thiz, "GST_FLOW_ERROR, Finish work and pause task! (%d)", g_atomic_int_get(&thiz->pending_frames));
+   } else if (thiz->downstream_flow_ret != GST_FLOW_OK) {  //other flow
+     GST_WARNING_OBJECT (thiz, "unsupport handle flow status: %d", thiz->downstream_flow_ret);
+   }
+ 
+-  // try_to_release_upstream_buffer(thiz);
+   return;
+ }
+ 
+@@ -830,43 +894,40 @@ static MppPixelFormat gst_change_to_mpp_format(GstVideoFormat format)
+ 
+   switch (format) {
+     case GST_VIDEO_FORMAT_I420:
+-      pixel = PIXEL_FORMAT_I420;
++      pixel = MPP_PIXEL_FORMAT_I420;
+       break;
+     case GST_VIDEO_FORMAT_NV21:
+-      pixel = PIXEL_FORMAT_NV21;
++      pixel = MPP_PIXEL_FORMAT_NV21;
+       break;
+     case GST_VIDEO_FORMAT_NV12:
+-      pixel = PIXEL_FORMAT_NV12;
++      pixel = MPP_PIXEL_FORMAT_NV12;
+       break;
+     default:
+-      pixel = PIXEL_FORMAT_UNKNOWN;
++      pixel = MPP_PIXEL_FORMAT_UNKNOWN;
+       break;
+   }
+   return pixel;
+ }
+ 
+-static MppCodingType
++static MppStreamCodecType
+ gst_change_mpp_ecoding_type (GstStructure * s)
+ {
+   if (gst_structure_has_name (s, "video/x-h264"))
+-    return CODING_H264;
++    return MPP_STREAM_CODEC_H264;
+ 
+   if (gst_structure_has_name (s, "video/x-h265"))
+-    return CODING_H265;
++    return MPP_STREAM_CODEC_H265;
+ 
+   if (gst_structure_has_name (s, "image/jpeg"))
+-    return CODING_MJPEG;
++    return MPP_STREAM_CODEC_MJPEG;
+ 
+   if (gst_structure_has_name (s, "video/x-vp8"))
+-    return CODING_VP8;
++    return MPP_STREAM_CODEC_VP8;
+ 
+   if (gst_structure_has_name (s, "video/x-vp9"))
+-    return CODING_VP9;
++    return MPP_STREAM_CODEC_VP9;
+ 
+-  return CODING_UNKNOWN;
+-}
+-static guint get_stride(guint width, guint align) {
+-  return (width + align - 1) & (~(align - 1));
++  return MPP_STREAM_CODEC_UNKNOWN;
+ }
+ 
+ static gboolean
+@@ -893,7 +954,6 @@ gst_spacemitenc_init_encoder (GstSpacemitEnc * thiz,
+   gint stride0, stride1, stride2;
+   GstStructure *structure;
+   GstVideoFormat fmt;
+-  gboolean ret = TRUE;
+ 
+   width = GST_VIDEO_INFO_WIDTH (&state->info);
+   height = GST_VIDEO_INFO_HEIGHT (&state->info);
+@@ -906,60 +966,99 @@ gst_spacemitenc_init_encoder (GstSpacemitEnc * thiz,
+ 
+   structure = gst_caps_get_structure (caps, 0);
+   thiz->eCodingType = gst_change_mpp_ecoding_type (structure);
+-  if (thiz->eCodingType == CODING_UNKNOWN) {
++  if (thiz->eCodingType == MPP_STREAM_CODEC_UNKNOWN) {
+     GST_ERROR_OBJECT(thiz, "error! no support eCodingType, structure: %" GST_PTR_FORMAT, structure);
+     return FALSE;
+   }
+   thiz->PixelFormat = gst_change_to_mpp_format(fmt);
+-  if(thiz->PixelFormat == PIXEL_FORMAT_UNKNOWN) {
++  if(thiz->PixelFormat == MPP_PIXEL_FORMAT_UNKNOWN) {
+     GST_ERROR_OBJECT(thiz, "error! no support PixelFormat, fmt: %s", gst_video_format_to_string (fmt));
+     return FALSE;
+   }
+   GST_DEBUG_OBJECT (thiz, "start init encoder %d, %d (%d %d) (%d, %d)",
+     width, height, fps_n, fps_d, thiz->eCodingType, thiz->PixelFormat);
+ 
+-  thiz->ctx->eCodecType = thiz->eCodecType;
+-  memset(&(thiz->ctx->stVencPara), 0, sizeof(MppVencPara));
+-  thiz->ctx->stVencPara.eCodingType = thiz->eCodingType;
+-  thiz->ctx->stVencPara.nWidth = width;
+-  thiz->ctx->stVencPara.nHeight = height;
+-  thiz->ctx->stVencPara.PixelFormat = thiz->PixelFormat;
+-  thiz->ctx->stVencPara.nBitrate = 5000000;
+-  thiz->ctx->stVencPara.nFrameRate = fps_n;
+-  thiz->ctx->stVencPara.nStride = get_stride(width, 8);
+-  thiz->ctx->stVencPara.nAlign = 1;
+-
++  g_mutex_lock (&thiz->channel_mutex);
++  if (g_atomic_int_get (&thiz->flushing)) {
++    g_mutex_unlock (&thiz->channel_mutex);
++    return FALSE;
++  }
++  gst_spacemitenc_close_channel_unlocked (thiz);
++  memset (&thiz->attr, 0, sizeof (thiz->attr));
++  thiz->attr.eCodecType = thiz->eCodingType;
++  thiz->attr.eInputPixelFormat = thiz->PixelFormat;
++  thiz->attr.u32Width = width;
++  thiz->attr.u32Height = height;
++  thiz->attr.u32Bitrate = 5000000;
++  thiz->attr.u32FrameRate = fps_n;
++  thiz->attr.u32Align = 4;
+   if (_gst_caps_has_feature (state->caps, GST_CAPS_FEATURE_MEMORY_DMABUF)) {
+     GST_DEBUG_OBJECT (thiz, "upstream element had dmabuf memory caps, is spacemitdec!!");
+-    thiz->ctx->stVencPara.eFrameBufferType = MPP_FRAME_BUFFERTYPE_DMABUF_EXTERNAL;
++    thiz->attr.eFrameBufMode = VENC_FRAME_BUF_DMABUF_EXTERNAL;
+   } else {
+     GST_DEBUG_OBJECT (thiz, "upstream element had no dmabuf memory caps");
+-    thiz->ctx->stVencPara.eFrameBufferType = MPP_FRAME_BUFFERTYPE_NORMAL_EXTERNAL;
++    thiz->attr.eFrameBufMode = VENC_FRAME_BUF_USERPTR_EXTERNAL;
+   }
+ 
+-  ret = VENC_Init(thiz->ctx);
+-  if (ret)
+-    goto err_exit;
+-
+-  if (thiz->eCodingType == CODING_VP8 || thiz->eCodingType == CODING_VP9) {
+-    thiz->mpppacket_pner = PACKET_Create ();
+-    if (!thiz->mpppacket_pner)
+-      goto err_exit;
+-    else
+-      PACKET_Alloc(thiz->mpppacket_pner, PACKET_SIZE);
++  g_mutex_lock (&venc_channel_lock);
++  for (thiz->chn_id = 0; thiz->chn_id < VENC_MAX_CHN; thiz->chn_id++) {
++    gint result = VENC_CreateChn (thiz->chn_id, &thiz->attr);
++    if (!result) {
++      thiz->channel_created = TRUE;
++      break;
++    }
++    if (result != ERR_VENC_BUSY)
++      break;
+   }
+-
++  g_mutex_unlock (&venc_channel_lock);
++  if (!thiz->channel_created)
++    goto err_exit;
++  if (VENC_EnableChn (thiz->chn_id) != ERR_VENC_OK)
++    goto err_exit;
++  thiz->channel_enabled = TRUE;
++  g_mutex_unlock (&thiz->channel_mutex);
++  thiz->downstream_flow_ret = GST_FLOW_OK;
++  thiz->at_eos = FALSE;
++  thiz->eos_sent = FALSE;
+   GST_DEBUG_OBJECT (thiz, "finish init encoder (%d %d %d) %s",
+     stride0, stride1, stride2, gst_video_format_to_string (fmt));
+-
+   return TRUE;
+ 
+ err_exit:
+-  VENC_DestoryChannel(thiz->ctx);
+-  GST_ERROR_OBJECT (thiz, "VENC_Init/PACKET_Create error, please check !");
++  gst_spacemitenc_close_channel_unlocked (thiz);
++  g_mutex_unlock (&thiz->channel_mutex);
++  GST_ERROR_OBJECT (thiz, "VENC_CreateChn/EnableChn failed");
+   return FALSE;
+ }
+ 
++static gboolean
++gst_spacemitenc_flush (GstVideoEncoder *encoder)
++{
++  GstSpacemitEnc *thiz = GST_SPACEMITENC (encoder);
++  GstVideoCodecState *output;
++  gboolean ret = TRUE;
++
++  gst_spacemitenc_close_channel (thiz);
++  thiz->downstream_flow_ret = GST_FLOW_OK;
++  thiz->frame_count = 0;
++  thiz->at_eos = FALSE;
++  thiz->eos_sent = FALSE;
++  g_atomic_int_set (&thiz->pending_frames, 0);
++  g_atomic_int_set (&thiz->flushing, FALSE);
++  output = gst_video_encoder_get_output_state (encoder);
++  if (thiz->input_state && output)
++    ret = gst_spacemitenc_init_encoder (thiz, thiz->input_state, output->caps);
++  if (output)
++    gst_video_codec_state_unref (output);
++  if (!ret) {
++    g_atomic_int_set (&thiz->flushing, TRUE);
++    thiz->downstream_flow_ret = GST_FLOW_ERROR;
++    GST_ELEMENT_ERROR (thiz, STREAM, ENCODE, ("Could not restart encoder"),
++        ("MPP channel recreation after flush failed"));
++  }
++  return ret;
++}
++
+ static gboolean
+ gst_spacemitenc_set_format (GstVideoEncoder * encoder,
+     GstVideoCodecState * state)
+@@ -1049,49 +1148,23 @@ gst_spacemitenc_propose_allocation (GstVideoEncoder * encoder, GstQuery * query)
+       (gst_spacemitenc_parent_class)->propose_allocation (encoder, query);
+ }
+ 
+-static void
+-gstbuffer_disposed (MppFrame *mppframe)
+-{
+-  GST_LOG ("Destory mppframe %d", FRAME_GetID(mppframe));
+-  FRAME_Destory(mppframe);
+-}
+-
+-MppFrame *get_mppframe_from_vdec_mem (GstSpacemitEnc * thiz, GstBuffer *input_buffer)
+-{
+-  GstMemory *mem;
+-  MppFrame *mppframe = NULL;
+-
+-  if (input_buffer != NULL) {
+-    mem = gst_buffer_peek_memory (input_buffer, 0);
+-
+-    if (GST_IS_SPACEMIT_DEC_ALLOCATOR (mem->allocator)) {    
+-      mppframe = gst_mini_object_get_qdata (GST_MINI_OBJECT (mem),
+-          GST_SPACEMIT_DEC_DMABUF_MEMORY_QUARK);
+-
+-      GST_DEBUG_OBJECT (thiz, "mem %p allocator is spacemit (dmabuf), mppframe id:%d, fd: %d, eos: %d",
+-        mem, FRAME_GetID(mppframe), FRAME_GetFD(mppframe, 0), FRAME_GetEos(mppframe));
+-    }
+-  }
+-
+-  return mppframe;
+-}
+-
+-static gint32 gst_spacemitenc_venc_encode (GstSpacemitEnc * thiz, MppFrame *mppframe)
++static gint32 gst_spacemitenc_venc_encode (GstSpacemitEnc * thiz, VideoFrameInfo *mppframe)
+ {
+   gint32 ret;
+-  static guint count = 0;
++  guint count = 0;
+ 
+   do {
+-    // ret = VENC_Encode(thiz->ctx, FRAME_GetBaseData(mppframe));
+-    ret = VENC_SendInputFrame(thiz->ctx, FRAME_GetBaseData(mppframe));
+-    if (ret != MPP_POLL_FAILED) {
++    if (g_atomic_int_get (&thiz->flushing))
++      return ERR_VENC_TIMEOUT;
++    ret = VENC_SendFrameSync (thiz->chn_id, mppframe);
++    if (ret != SPACEMIT_MPP_NO_DATA) {
+       break;
+     } else {
+       if (count >= 2 && count < MAX_POLL_TIME) {
+         g_usleep(500);
+       } else if (count >= MAX_POLL_TIME) {
+         GST_ERROR_OBJECT (thiz, "try max times: %u ms, fail return(%d)", MAX_POLL_TIME / 2, ret);
+-        ret = MPP_POLL_FAILED;
++        ret = ERR_VENC_TIMEOUT;
+         break;
+       }
+     }
+@@ -1106,98 +1179,95 @@ static gint32 gst_spacemitenc_venc_encode (GstSpacemitEnc * thiz, MppFrame *mppf
+ static GstFlowReturn gst_spacemitenc_encode_one_frame (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
+ {
+   GstSpacemitEnc *thiz = GST_SPACEMITENC (encoder);
+-  MppFrame *mppframe = NULL;
++  VideoFrameInfo mppframe = {0};
+   GstFlowReturn flow_ret = GST_FLOW_OK;
+   GstVideoFrame video_frame;
++  GstBuffer *buffer = NULL;
+   gint32 ret;
+-  gint32 mppframe_id;
+-  GstMemory *mem = NULL;
+-  gint fd = -1;
+-  gpointer data = NULL;
+-  gint try_count = 0;
+ 
+   if (frame) {
+     GST_DEBUG_OBJECT (thiz, "handle a frame %p, snb:%u, input buffer pts: %"  GST_TIME_FORMAT ", dts %" GST_TIME_FORMAT,
+         frame, frame->system_frame_number, GST_TIME_ARGS (GST_BUFFER_PTS (frame->input_buffer)),
+         GST_TIME_ARGS (GST_BUFFER_DTS (frame->input_buffer)));
+ 
+-    while (1) {
+-      GST_OBJECT_LOCK (thiz);
+-      data = g_queue_pop_tail(&thiz->id_queue);
+-      GST_OBJECT_UNLOCK (thiz);
+-      if (data == NULL) {
+-        usleep(1000);
+-        try_count++;
+-        if (try_count >= 500) {
+-          GST_WARNING_OBJECT (thiz, "no free mpp frame id, drop frame, maybe no sink or sink is very slow");
+-          flow_ret = GST_FLOW_DROP_FRAME;
+-          goto done;
+-        }
+-        continue;
+-      } else {
+-        try_count = 0;
+-        break;
+-      }
++    buffer = gst_buffer_ref (frame->input_buffer);
++    if (!gst_video_frame_map (&video_frame, &thiz->input_state->info,
++            buffer, GST_MAP_READ)) {
++      gst_buffer_unref (buffer);
++      return GST_FLOW_ERROR;
+     }
+-
+-    mppframe_id = (gint32)data - 1;
+-    mppframe = FRAME_Create();
+-    FRAME_SetID(mppframe, mppframe_id);
+-    gst_mini_object_weak_ref(GST_MINI_OBJECT(frame->input_buffer),
+-                            (GstMiniObjectNotify) gstbuffer_disposed,
+-                            mppframe);
+-
+-    if (thiz->ctx->stVencPara.eFrameBufferType == MPP_FRAME_BUFFERTYPE_DMABUF_EXTERNAL) {
+-      mem = gst_buffer_peek_memory(frame->input_buffer, 0);
+-      fd = gst_dmabuf_memory_get_fd(mem);
+-      FRAME_SetFD(mppframe, fd, 0);
++    mppframe.eFrameType = FRAME_TYPE_COMMON;
++    mppframe.stCommFrameInfo.u32Width = GST_VIDEO_FRAME_WIDTH (&video_frame);
++    mppframe.stCommFrameInfo.u32Height = GST_VIDEO_FRAME_HEIGHT (&video_frame);
++    mppframe.stCommFrameInfo.ePixelFormat = thiz->PixelFormat;
++    mppframe.stVFrame.u32PlaneNum = GST_VIDEO_FRAME_N_PLANES (&video_frame);
++    for (guint i = 0; i < mppframe.stVFrame.u32PlaneNum; i++) {
++      guint rows = i ? (GST_VIDEO_FRAME_HEIGHT (&video_frame) + 1) / 2 :
++          GST_VIDEO_FRAME_HEIGHT (&video_frame);
++      gint stride = GST_VIDEO_FRAME_PLANE_STRIDE (&video_frame, i);
++      if (stride <= 0)
++        goto invalid_layout;
++      mppframe.stVFrame.ulPlaneVirAddr[i] =
++          (UL) GST_VIDEO_FRAME_PLANE_DATA (&video_frame, i);
++      mppframe.stVFrame.u32PlaneStride[i] = stride;
++      mppframe.stVFrame.u32PlaneSize[i] = stride * rows;
++      mppframe.stVFrame.u32PlaneSizeValid[i] = stride * rows;
++      mppframe.stVFrame.u32TotalSize += stride * rows;
+     }
+-
+-    gst_video_frame_map (&video_frame, &thiz->input_state->info, frame->input_buffer, GST_MAP_READ);
+-    if (thiz->PixelFormat == PIXEL_FORMAT_I420) {
+-      FRAME_SetDataUsedNum(mppframe, 3);
+-      FRAME_SetDataPointer(mppframe, 0, GST_VIDEO_FRAME_PLANE_DATA (&video_frame, 0));
+-      FRAME_SetDataPointer(mppframe, 1, GST_VIDEO_FRAME_PLANE_DATA (&video_frame, 1));
+-      FRAME_SetDataPointer(mppframe, 2, GST_VIDEO_FRAME_PLANE_DATA (&video_frame, 2));
+-    } else {
+-#if 0
+-      //SF_OMX_BUF_INFO *pBufInfo = pOMXBuffer->pOutputPortPrivate;
+-      //LOG(SF_LOG_INFO, "%p %d %p\r\n", pOMXBuffer->pBuffer, pOMXBuffer->nFilledLen, pBufInfo->remap_vaddr);
+-      GST_DEBUG_OBJECT (thiz, "debug save video_frame in file: %s, %d, (%d, %d, %d)",
+-        gst_video_format_to_string(GST_VIDEO_FRAME_FORMAT(&video_frame)),
+-        GST_VIDEO_FRAME_N_PLANES(&video_frame), GST_VIDEO_FRAME_SIZE(&video_frame),
+-        GST_VIDEO_FRAME_WIDTH(&video_frame), GST_VIDEO_FRAME_HEIGHT(&video_frame));
+-      fwrite(GST_VIDEO_FRAME_COMP_DATA (&video_frame, 0), 1, GST_VIDEO_FRAME_WIDTH(&video_frame)*GST_VIDEO_FRAME_HEIGHT(&video_frame), fbbb);
+-      fwrite(GST_VIDEO_FRAME_COMP_DATA (&video_frame, 1), 1, GST_VIDEO_FRAME_WIDTH(&video_frame)*GST_VIDEO_FRAME_HEIGHT(&video_frame)/2, fbbb);
+-      fsync(fbbb);
+-#endif
+-      FRAME_SetDataUsedNum(mppframe, 2);
+-      FRAME_SetDataPointer(mppframe, 0, GST_VIDEO_FRAME_PLANE_DATA (&video_frame, 0));
+-      FRAME_SetDataPointer(mppframe, 1, GST_VIDEO_FRAME_PLANE_DATA (&video_frame, 1));
++    if (thiz->attr.eFrameBufMode == VENC_FRAME_BUF_DMABUF_EXTERNAL) {
++      GstMemory *mem = gst_buffer_peek_memory (buffer, 0);
++      gsize offset;
++      gst_memory_get_sizes (mem, &offset, NULL);
++      if (gst_buffer_n_memory (buffer) != 1 ||
++          !gst_is_dmabuf_memory (mem) || offset != 0)
++        goto invalid_layout;
++      /* MPP imports fd[0] using its configured contiguous plane layout. */
++      gsize plane_offset = 0;
++      for (guint i = 0; i < mppframe.stVFrame.u32PlaneNum; i++) {
++        if (GST_VIDEO_FRAME_PLANE_OFFSET (&video_frame, i) != plane_offset ||
++            GST_VIDEO_FRAME_PLANE_STRIDE (&video_frame, i) !=
++            GST_VIDEO_INFO_PLANE_STRIDE (&thiz->input_state->info, i))
++          goto invalid_layout;
++        plane_offset += mppframe.stVFrame.u32PlaneSize[i];
++      }
++      mppframe.stVFrame.u32Fd[0] = gst_dmabuf_memory_get_fd (mem);
+     }
+-    gst_video_frame_unmap (&video_frame);
+-
+-    setup_input_buffer_and_mppframe_hash (thiz, FRAME_GetID(mppframe), frame->input_buffer);
+-
+-    FRAME_SetEos(mppframe, FRAME_NO_EOS);
+-    FRAME_SetPts(mppframe, GST_BUFFER_PTS (frame->input_buffer));
+-    thiz->frame_count++;
++    mppframe.stVFrame.u64PTS = GST_CLOCK_TIME_IS_VALID (frame->pts) ?
++        frame->pts / GST_USECOND : 0;
+   } else {
+     GST_DEBUG_OBJECT (thiz, "null frame enc, need eos");
+-    FRAME_SetEos(thiz->mppframe, FRAME_EOS_WITHOUT_DATA);
+-    mppframe = thiz->mppframe;
++    mppframe.stVFrame.u32FrameFlag = MPP_FRAME_FLAG_EOS;
+   }
+ 
+-  GST_LOG_OBJECT (thiz, "start to try VENC_SendInputFrame, mppframe_id:%d", mppframe_id);
+-  ret = gst_spacemitenc_venc_encode (thiz, mppframe);
+-  if (ret != MPP_OK) {
+-    GST_ELEMENT_ERROR (thiz, STREAM, ENCODE, ("Could not encode frame"), ("VENC_SendInputFrame return %d", ret));
++  GST_LOG_OBJECT (thiz, "start to try VENC_SendFrameSync");
++  /* Keep the mapping and buffer reference alive until Sync returns. */
++  ret = gst_spacemitenc_venc_encode (thiz, &mppframe);
++  if (g_atomic_int_get (&thiz->flushing)) {
++    flow_ret = GST_FLOW_FLUSHING;
++    goto done;
++  }
++  if (ret != ERR_VENC_OK) {
++    GST_ELEMENT_ERROR (thiz, STREAM, ENCODE, ("Could not encode frame"),
++        ("VENC_SendFrameSync return %d", ret));
+     flow_ret = GST_FLOW_ERROR;
+     goto done;
+   }
++  if (frame)
++    thiz->frame_count++;
++  else
++    thiz->eos_sent = TRUE;
+ 
+ done:
++  if (buffer) {
++    gst_video_frame_unmap (&video_frame);
++    gst_buffer_unref (buffer);
++  }
+   return flow_ret;
++
++invalid_layout:
++  GST_ERROR_OBJECT (thiz, "Unsupported input plane/DMA-BUF layout");
++  flow_ret = GST_FLOW_ERROR;
++  goto done;
+ }
+ 
+ static GstFlowReturn
+@@ -1212,7 +1282,6 @@ gst_spacemitenc_handle_frame (GstVideoEncoder * encoder,
+   gint i, j;
+   gsize buf_length = 0;
+   GstFlowReturn flow_ret;
+-  MppFrame *mppframe = NULL;
+ 
+   GST_DEBUG_OBJECT (thiz, "start handle frame");
+ 
+@@ -1230,25 +1299,23 @@ gst_spacemitenc_handle_frame (GstVideoEncoder * encoder,
+     // }
+   }
+ 
+-  GST_VIDEO_ENCODER_STREAM_UNLOCK (encoder);
+-  flow_ret = gst_spacemitenc_encode_one_frame (encoder, frame);
+-  GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
++  /* Send EOS once; subsequent NULL frames only drain the remaining packets. */
++  if (frame || !thiz->eos_sent) {
++    GST_VIDEO_ENCODER_STREAM_UNLOCK (encoder);
++    flow_ret = gst_spacemitenc_encode_one_frame (encoder, frame);
++    GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
+ 
+-  if (flow_ret == GST_FLOW_DROP_FRAME) {
+-    flow_ret = GST_FLOW_OK;
+-    goto done;
++    if (flow_ret != GST_FLOW_OK)
++      goto done;
+   }
+ 
+-  if (flow_ret != GST_FLOW_OK)
+-    goto done;
+-
+-  g_atomic_int_inc(&thiz->pending_frames);
++  if (frame)
++    g_atomic_int_inc(&thiz->pending_frames);
+   // thiz->pending_frames++;
+ 
+-  flow_ret = thiz->downstream_flow_ret;
+-
+   /* Waiting encode finish and push packet to downstream */
+   gst_spacemitenc_handle_packet (encoder);
++  flow_ret = thiz->downstream_flow_ret;
+ 
+   if (frame) {
+     GST_DEBUG_OBJECT (thiz, "finish handle frame:%p, ref_count:%d, finish sum:%d, buf%p, ref: %d, F:%d",
+@@ -1260,7 +1327,9 @@ gst_spacemitenc_handle_frame (GstVideoEncoder * encoder,
+   }
+ 
+ done:
+-  // try_to_release_upstream_buffer(thiz);
++  if (frame)
++    gst_video_codec_frame_unref (frame);
++  thiz->downstream_flow_ret = flow_ret;
+   return flow_ret;
+ 
+ downstream:
+@@ -1271,14 +1340,12 @@ downstream:
+ }
+ release_frame:
+ {
+-  gst_video_codec_frame_unref (frame);
+   goto done;
+ }
+ flow_eos:
+ {
+-  GST_DEBUG_OBJECT (thiz, "Get an eos, exit handle");
+-  // drain_all_upstream_buffer(thiz);
+-  flow_ret = GST_FLOW_EOS;
++  if (flow_ret == GST_FLOW_EOS)
++    GST_DEBUG_OBJECT (thiz, "Get an eos, exit handle");
+   goto done;
+ }
+ negotiate_err:
+@@ -1293,15 +1360,20 @@ static GstFlowReturn
+ gst_spacemitenc_finish (GstVideoEncoder * encoder)
+ {
+   GstSpacemitEnc *thiz = GST_SPACEMITENC (encoder);
++  GstFlowReturn flow_ret;
++
++  if (g_atomic_int_get (&thiz->flushing))
++    return GST_FLOW_FLUSHING;
+ 
+-  if (thiz->frame_count == 0)
++  if (thiz->frame_count == 0 || thiz->at_eos)
+     return GST_FLOW_OK;
+ 
+   GST_DEBUG_OBJECT(thiz, "finish test3");
+ 
+   /* Drain encoder */
+-  while ((gst_spacemitenc_handle_frame (encoder, NULL)) == GST_FLOW_OK);
+-  // drain_all_upstream_buffer(thiz);
++  while ((flow_ret = gst_spacemitenc_handle_frame (encoder, NULL)) == GST_FLOW_OK);
++  if (flow_ret != GST_FLOW_EOS)
++    return flow_ret;
+ 
+   thiz->at_eos = TRUE;
+ 
+@@ -1312,7 +1384,8 @@ gst_spacemitenc_finish (GstVideoEncoder * encoder)
+   GstTask *task = encoder->srcpad->task;
+   if (task) {
+     //GST_OBJECT_LOCK (task);
+-    while (GST_TASK_STATE (task) == GST_TASK_STARTED) {
++    while (GST_TASK_STATE (task) == GST_TASK_STARTED &&
++        !g_atomic_int_get (&thiz->flushing)) {
+       GST_DEBUG_OBJECT(thiz, "finish test4");
+       g_usleep(400 * 1000);
+       //GST_TASK_WAIT (task);
+diff --git a/ext/spacemit/spacemitcodec/gstspacemitenc.h b/ext/spacemit/spacemitcodec/gstspacemitenc.h
+index 1b854ae..b02819f 100644
+--- a/ext/spacemit/spacemitcodec/gstspacemitenc.h
++++ b/ext/spacemit/spacemitcodec/gstspacemitenc.h
+@@ -10,7 +10,9 @@
+ #include <gst/video/gstvideoencoder.h>
+ #include "gstspacemitallocator.h"
+ 
+-#include <venc.h>
++#include <venc/venc_api.h>
++#include <sys/sys_api.h>
++#include <sys/vb_api.h>
+ 
+ G_BEGIN_DECLS
+ 
+@@ -87,7 +89,6 @@ struct _GstSpacemitEnc
+   gboolean max_bitrate_changed;
+ 
+ //  GMutex mutex;
+-  GHashTable *bufs_hash;
+ 	guint width;
+   guint height;
+ 	guint eCodecType;
+@@ -98,13 +99,17 @@ struct _GstSpacemitEnc
+   GstFlowReturn downstream_flow_ret;
+   gint pending_frames;
+   gboolean at_eos;
+-  MppVencCtx *ctx;
+-	MppVencPara *para;
+-	MppPacket *mpppacket;
+-	MppPacket *mpppacket_pner;
+-	MppFrame *mppframe;
++  gboolean eos_sent;
++  GMutex channel_mutex;
++  gint flushing;
++  gint chn_id;
++  VencChnAttr attr;
++  StreamBufferInfo mpppacket;
++  StreamBufferInfo mpppacket_pner;
++  gboolean runtime_initialized;
++  gboolean channel_created;
++  gboolean channel_enabled;
+ 
+-	GQueue id_queue;
+ };
+ 
+ struct _GstSpacemitEncClass
+-- 
+2.34.1
+
